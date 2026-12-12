@@ -8,6 +8,8 @@ import (
 	"bitcoin-pure/internal/utreexo"
 	"bytes"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -285,14 +287,14 @@ func TestMineBlockSearchSpaceRollsCoinbaseExtraNonce(t *testing.T) {
 	}
 
 	calls := 0
-	svc.mineHeaderFn = func(header types.BlockHeader, params consensus.ChainParams, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
+	svc.mineHeaderFn = func(header types.BlockHeader, params consensus.ChainParams, last uint64, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
 		calls++
 		switch calls {
 		case 1:
 			return types.BlockHeader{}, false, consensus.ErrMiningNonceExhausted
 		case 2:
-			if header.Nonce != 0 {
-				t.Fatalf("rolled header nonce = %d, want 0", header.Nonce)
+			if header.Nonce != 37 || last != 49 {
+				t.Fatalf("rolled header range = %d..%d, want 37..49", header.Nonce, last)
 			}
 			return mineHeaderForNodeTest(header), true, nil
 		default:
@@ -301,7 +303,7 @@ func TestMineBlockSearchSpaceRollsCoinbaseExtraNonce(t *testing.T) {
 		}
 	}
 
-	mined, fresh, err := svc.mineBlockSearchSpace(block, consensus.RegtestParams(), view.UTXOAcc, nil)
+	mined, fresh, err := svc.mineBlockSearchSpace(block, consensus.RegtestParams(), view.UTXOAcc, nonceRange{37, 49}, nil)
 	if err != nil {
 		t.Fatalf("mineBlockSearchSpace: %v", err)
 	}
@@ -350,7 +352,7 @@ func TestMineBlockSearchSpaceRollsTimestampForward(t *testing.T) {
 	svc.miningTimeFn = func() time.Time { return time.Unix(int64(now), 0) }
 
 	var calls int
-	svc.mineHeaderFn = func(header types.BlockHeader, params consensus.ChainParams, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
+	svc.mineHeaderFn = func(header types.BlockHeader, params consensus.ChainParams, last uint64, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
 		calls++
 		switch calls {
 		case 1:
@@ -378,7 +380,7 @@ func TestMineBlockSearchSpaceRollsTimestampForward(t *testing.T) {
 		}
 	}
 
-	mined, fresh, err := svc.mineBlockSearchSpace(block, consensus.RegtestParams(), view.UTXOAcc, nil)
+	mined, fresh, err := svc.mineBlockSearchSpace(block, consensus.RegtestParams(), view.UTXOAcc, miningRange(0, 1), nil)
 	if err != nil {
 		t.Fatalf("mineBlockSearchSpace: %v", err)
 	}
@@ -410,7 +412,7 @@ func TestMineBlockSearchSpaceStopsOnServiceShutdown(t *testing.T) {
 		t.Fatal("missing committed chain view")
 	}
 	block := nextCoinbaseBlock(view.Height, view.TipHeader, svc.chainState.ChainState().UTXOs(), 9, view.TipHeader.Timestamp+600)
-	svc.mineHeaderFn = func(header types.BlockHeader, params consensus.ChainParams, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
+	svc.mineHeaderFn = func(header types.BlockHeader, params consensus.ChainParams, last uint64, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
 		svc.stopOnce.Do(func() { close(svc.stopCh) })
 		if shouldContinue(0) {
 			return types.BlockHeader{}, false, errors.New("mining should stop when the service is shutting down")
@@ -418,7 +420,7 @@ func TestMineBlockSearchSpaceStopsOnServiceShutdown(t *testing.T) {
 		return types.BlockHeader{}, false, nil
 	}
 
-	_, fresh, err := svc.mineBlockSearchSpace(block, consensus.RegtestParams(), view.UTXOAcc, nil)
+	_, fresh, err := svc.mineBlockSearchSpace(block, consensus.RegtestParams(), view.UTXOAcc, miningRange(0, 1), nil)
 	if err != nil {
 		t.Fatalf("mineBlockSearchSpace: %v", err)
 	}
@@ -797,7 +799,7 @@ func TestMineOneBlockRefreshesInterruptedTemplate(t *testing.T) {
 
 	tx := spendTxForNodeTest(t, 7, types.OutPoint{TxID: genesisTxID, Vout: 0}, 50, 8, 1)
 	var calls int
-	svc.mineHeaderFn = func(header types.BlockHeader, params consensus.ChainParams, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
+	svc.mineHeaderFn = func(header types.BlockHeader, params consensus.ChainParams, last uint64, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
 		calls++
 		switch calls {
 		case 1:
@@ -906,5 +908,86 @@ func TestTemplateTelemetryCandidateFrontierIsCurrent(t *testing.T) {
 	telemetry.noteNoChangeRefresh(0)
 	if got := telemetry.snapshot().FrontierCandidates; got != 0 {
 		t.Fatalf("frontier candidates after empty refresh = %d, want 0", got)
+	}
+}
+
+func TestContinuousAndManualMiningPartitionSearch(t *testing.T) {
+	const workers = 4
+	const slots = workers + 1
+	svc := regressionService(t)
+	svc.cfg.MinerEnabled = true
+	svc.cfg.MinerWorkers = workers
+	svc.cfg.MinerPubKey = nodeSignerPubKey(9)
+	initial := svc.genesis.Header.Timestamp + 100
+	var now atomic.Int64
+	now.Store(int64(initial))
+	svc.miningTimeFn = func() time.Time { return time.Unix(now.Load(), 0) }
+	starts := make(chan nonceRange, slots)
+	roll := make(chan struct{})
+	stop := make(chan struct{})
+	svc.mineHeaderFn = func(h types.BlockHeader, _ consensus.ChainParams, last uint64, keep func(uint64) bool) (types.BlockHeader, bool, error) {
+		select {
+		case starts <- nonceRange{h.Nonce, last}:
+		case <-stop:
+			return types.BlockHeader{}, false, ErrServiceStopping
+		}
+		if h.Timestamp == initial {
+			select {
+			case <-roll:
+			case <-stop:
+				return types.BlockHeader{}, false, ErrServiceStopping
+			}
+			if keep(h.Nonce) {
+				t.Error("expected timestamp change to interrupt search")
+			}
+			return types.BlockHeader{}, false, nil
+		}
+		if h.Timestamp != initial+1 {
+			t.Errorf("unexpected timestamp %d", h.Timestamp)
+		}
+		<-stop
+		return types.BlockHeader{}, false, ErrServiceStopping
+	}
+	var wg sync.WaitGroup
+	defer func() { close(stop); wg.Wait() }()
+	for id := range workers {
+		wg.Go(func() { svc.minerManager().minerLoop(id) })
+	}
+	wg.Go(func() {
+		if _, err := svc.mineOneBlock(); !errors.Is(err, ErrServiceStopping) {
+			t.Errorf("manual mining error %v", err)
+		}
+	})
+	for round := range 2 {
+		ranges := make(map[uint64]uint64)
+		for range slots {
+			select {
+			case span := <-starts:
+				ranges[span.first] = span.last
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for miners")
+			}
+		}
+		var next uint64
+		for slot := range slots {
+			last, ok := ranges[next]
+			if !ok || last < next || last-next < 4095 {
+				t.Fatalf("gap or overlap in round %d at %d, ranges %v", round, next, ranges)
+			}
+			if span := miningRange(uint64(slot), slots); span.first != next || span.last != last {
+				t.Fatalf("worker %d changed range", slot)
+			}
+			next = last + 1
+		}
+		if next != 0 {
+			t.Fatal("last nonce was left unassigned")
+		}
+		if round == 0 {
+			now.Add(1)
+			close(roll)
+		}
+	}
+	if stats := svc.BlockTemplateStats(); stats.FullBuilds != 1 || stats.CacheHits != workers {
+		t.Fatalf("template builds %+v", stats)
 	}
 }

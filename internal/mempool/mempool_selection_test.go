@@ -2,6 +2,7 @@ package mempool
 
 import (
 	"bitcoin-pure/internal/consensus"
+	"bitcoin-pure/internal/crypto"
 	"bitcoin-pure/internal/types"
 	"bytes"
 	"strings"
@@ -657,4 +658,73 @@ func cloneUtxos(utxos consensus.UtxoSet) consensus.UtxoSet {
 		out[outPoint] = entry
 	}
 	return out
+}
+
+func TestConfirmationRescoresSharedDescendantsOnce(t *testing.T) {
+	h := newMempoolInvariantHarness(t)
+	root := signedXOnlySpendToOutputs(t, 1, types.OutPoint{TxID: [32]byte{0xa0, 1}}, 100, []types.TxOutput{types.NewXOnlyOutput(49, signerPubKey(2)), types.NewXOnlyOutput(49, signerPubKey(3))})
+	join := types.Transaction{Base: types.TxBase{Version: 1, Outputs: []types.TxOutput{types.NewXOnlyOutput(93, signerPubKey(6))}}}
+	txs := []types.Transaction{root}
+	var inputs []consensus.UtxoEntry
+	for i := range 2 {
+		child := spendTx(t, byte(2+i), types.OutPoint{TxID: consensus.TxID(&root), Vout: uint32(i)}, 49, byte(4+i), 1)
+		txs = append(txs, child)
+		join.Base.Inputs = append(join.Base.Inputs, types.TxInput{PrevOut: types.OutPoint{TxID: consensus.TxID(&child)}})
+		inputs = append(inputs, consensus.UtxoEntryFromOutput(child.Base.Outputs[0]))
+	}
+	for i := range inputs {
+		msg, err := consensus.Sighash(&join, i, inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sig := crypto.SignSchnorrForTest([32]byte{byte(4 + i)}, &msg)
+		join.Auth.Entries = append(join.Auth.Entries, types.NewXOnlyAuthEntry(sig))
+	}
+	for _, tx := range append(txs, join) {
+		if admission, err := h.pool.AcceptTx(tx, h.chain, h.rules); err != nil || admission.Orphaned {
+			t.Fatalf("admit %v %v", admission, err)
+		}
+	}
+	ids := h.pool.SortedTxIDs()
+	h.assertSelectionInvariants("before confirmation")
+	h.connectBlock(txs[:1])
+	if len(ids) != 4 || len(h.pool.SortedTxIDs()) != 3 {
+		t.Fatal("stale reconciliation IDs")
+	}
+	h.assertPoolInvariants("after confirmation")
+	h.assertSelectionInvariants("after confirmation")
+	h.assertReindexStable("after confirmation")
+}
+
+func TestTemplateReconsidersFeesOnlyWhenSpaceIsScarce(t *testing.T) {
+	pool := NewWithConfig(PoolConfig{})
+	base := make(consensus.UtxoSet)
+	rules := consensus.DefaultConsensusRules()
+	var selected []SnapshotEntry
+	for i, fee := range []uint64{1000, 9000} {
+		op := types.OutPoint{TxID: [32]byte{byte(i + 1)}}
+		base[op] = consensus.UtxoEntry{ValueAtoms: 10000, PubKey: signerPubKey(1)}
+		tx := spendTx(t, 1, op, 10000, 2, fee)
+		if _, err := pool.AcceptTx(tx, base, rules); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			selected, _ = pool.SelectForBlock(base, rules, tx.EncodedLen())
+		}
+	}
+	capacity := selected[0].Size
+	context := consensus.TxValidationContext{Params: consensus.MainnetParams()}
+	extend := func(limit int) ([]SnapshotEntry, uint64, bool) {
+		return pool.TryExtendTemplate(consensus.LookupFromSet(base), consensus.NewUtxoOverlay(base), context, rules, limit, selected)
+	}
+	if _, _, ok := extend(capacity); ok {
+		t.Fatal("append would exclude a higher fee")
+	}
+	if added, fees, ok := extend(pool.Stats().Bytes); !ok || len(added) != 1 || fees != 9000 {
+		t.Fatal("expected append when both fit")
+	}
+	picked, fees := pool.SelectForBlock(base, rules, capacity)
+	if len(picked) != 1 || fees != 9000 {
+		t.Fatalf("selected %d entries paying %d", len(picked), fees)
+	}
 }

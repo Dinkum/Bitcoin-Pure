@@ -635,15 +635,7 @@ func openPersistentChainStateFromMeta(path string, profile types.ChainProfile, r
 			return nil, err
 		}
 		if walletIndexHeight == nil || *walletIndexHeight != stored.Height {
-			fastSyncState, err := store.LoadFastSyncState()
-			if err != nil {
-				store.Close()
-				return nil, err
-			}
-			if fastSyncState == nil {
-				err = store.RebuildWalletIndexes(stored.Height)
-			}
-			if err != nil {
+			if err := store.RebuildWalletIndexes(stored.Height); err != nil {
 				store.Close()
 				return nil, err
 			}

@@ -18,7 +18,6 @@ type persistedMempoolState struct {
 }
 
 type livePersistedMempoolSnapshot struct {
-	Epoch   uint64
 	State   persistedMempoolState
 	Entries map[[32]byte]mempool.PersistedEntry
 	Orphans map[[32]byte]mempool.PersistedOrphan
@@ -88,101 +87,78 @@ func (s *Service) flushMempoolPersistence() error {
 	}
 	s.mempoolPersistMu.Lock()
 	defer s.mempoolPersistMu.Unlock()
-	if !s.mempoolPersistState.Valid || s.mempoolFastFlushes >= mempoolFullReconcileInterval {
-		return s.flushMempoolPersistenceFullLocked()
-	}
+	// Block application publishes the new tip before removing confirmed
+	// transactions. Capture both together, then release the lock before I/O.
+	s.blockApplyMu.Lock()
 	tip, ok := s.chainState.tipSnapshot()
 	if !ok {
-		return s.flushMempoolPersistenceFullLocked()
-	}
-	changes, complete := s.pool.PersistenceChangesSince(s.mempoolPersistEpoch)
-	if !complete {
-		return s.flushMempoolPersistenceFullLocked()
-	}
-	if changes.EntryCount == 0 && changes.OrphanCount == 0 {
-		if err := s.chainState.Store().ClearMempoolState(); err != nil {
-			return err
-		}
-		s.mempoolPersistState = persistedMempoolState{}
-		s.mempoolPersistEpoch = changes.Epoch
-		s.mempoolFastFlushes = 0
-		s.pool.AcknowledgePersistence(changes.Epoch)
+		s.blockApplyMu.Unlock()
 		return nil
 	}
+	var changes mempool.PersistenceChanges
+	var full mempool.PersistenceSnapshot
+	var journal bool
+	if s.mempoolPersistState.Valid && s.mempoolFastFlushes < mempoolFullReconcileInterval {
+		changes, journal = s.pool.PersistenceChangesSince(s.mempoolPersistEpoch)
+	}
+	if !journal {
+		full = s.pool.PersistenceSnapshot()
+	}
+	s.blockApplyMu.Unlock()
+
 	meta := storage.StoredMempoolStateMeta{
 		Version:   3,
 		Profile:   s.cfg.Profile,
 		TipHeight: tip.Height,
 		TipHash:   tip.TipHash,
+		Policy:    s.pool.Config(),
 	}
-	delta, changed := buildStoredMempoolJournalDelta(changes, s.mempoolPersistState, meta)
-	if changed {
-		if err := s.chainState.Store().ApplyMempoolStateDelta(delta); err != nil {
-			return err
-		}
+	epoch := full.Epoch
+	empty := len(full.Entries) == 0 && len(full.Orphans) == 0
+	if journal {
+		epoch = changes.Epoch
+		empty = changes.EntryCount == 0 && changes.OrphanCount == 0
 	}
-	applyMempoolJournalChanges(&s.mempoolPersistState, changes, meta)
-	s.mempoolPersistEpoch = changes.Epoch
-	s.mempoolFastFlushes++
-	s.pool.AcknowledgePersistence(changes.Epoch)
-	return nil
-}
-
-func (s *Service) flushMempoolPersistenceFullLocked() error {
-	snapshot, ok := s.buildPersistableMempoolSnapshot()
-	if !ok {
-		if !s.mempoolPersistState.Valid {
-			s.mempoolPersistEpoch = snapshot.Epoch
-			s.mempoolFastFlushes = 0
-			s.pool.AcknowledgePersistence(snapshot.Epoch)
-			return nil
-		}
-		if err := s.chainState.Store().ClearMempoolState(); err != nil {
-			return err
+	switch {
+	case empty:
+		if s.mempoolPersistState.Valid {
+			if err := s.chainState.Store().ClearMempoolState(); err != nil {
+				return err
+			}
 		}
 		s.mempoolPersistState = persistedMempoolState{}
-		s.mempoolPersistEpoch = snapshot.Epoch
 		s.mempoolFastFlushes = 0
-		s.pool.AcknowledgePersistence(snapshot.Epoch)
-		return nil
-	}
-	delta, changed := buildStoredMempoolDelta(snapshot, s.mempoolPersistState)
-	if changed {
-		if err := s.chainState.Store().ApplyMempoolStateDelta(delta); err != nil {
-			return err
+	case journal:
+		delta, changed := buildStoredMempoolJournalDelta(changes, s.mempoolPersistState, meta)
+		if changed {
+			if err := s.chainState.Store().ApplyMempoolStateDelta(delta); err != nil {
+				return err
+			}
 		}
+		applyMempoolJournalChanges(&s.mempoolPersistState, changes, meta)
+		s.mempoolFastFlushes++
+	default:
+		snapshot := buildPersistableMempoolSnapshot(full, meta)
+		delta, changed := buildStoredMempoolDelta(snapshot, s.mempoolPersistState)
+		if changed {
+			if err := s.chainState.Store().ApplyMempoolStateDelta(delta); err != nil {
+				return err
+			}
+		}
+		s.mempoolPersistState = snapshot.State
+		s.mempoolFastFlushes = 0
 	}
-	s.mempoolPersistState = snapshot.State
-	s.mempoolPersistEpoch = snapshot.Epoch
-	s.mempoolFastFlushes = 0
-	s.pool.AcknowledgePersistence(snapshot.Epoch)
+	s.mempoolPersistEpoch = epoch
+	s.pool.AcknowledgePersistence(epoch)
 	return nil
 }
 
-func (s *Service) buildPersistableMempoolSnapshot() (livePersistedMempoolSnapshot, bool) {
-	if s == nil || s.pool == nil || s.chainState == nil {
-		return livePersistedMempoolSnapshot{}, false
-	}
-	tip, ok := s.chainState.tipSnapshot()
-	if !ok {
-		return livePersistedMempoolSnapshot{}, false
-	}
-	poolSnapshot := s.pool.PersistenceSnapshot()
-	entries := poolSnapshot.Entries
-	orphans := poolSnapshot.Orphans
-	if len(entries) == 0 && len(orphans) == 0 {
-		return livePersistedMempoolSnapshot{Epoch: poolSnapshot.Epoch}, false
-	}
+func buildPersistableMempoolSnapshot(poolSnapshot mempool.PersistenceSnapshot, meta storage.StoredMempoolStateMeta) livePersistedMempoolSnapshot {
+	entries, orphans := poolSnapshot.Entries, poolSnapshot.Orphans
 	snapshot := livePersistedMempoolSnapshot{
-		Epoch: poolSnapshot.Epoch,
 		State: persistedMempoolState{
-			Valid: true,
-			Meta: storage.StoredMempoolStateMeta{
-				Version:   3,
-				Profile:   s.cfg.Profile,
-				TipHeight: tip.Height,
-				TipHash:   tip.TipHash,
-			},
+			Valid:   true,
+			Meta:    meta,
 			Entries: make(map[[32]byte]persistedMempoolEntryFingerprint, len(entries)),
 			Orphans: make(map[[32]byte]persistedMempoolOrphanFingerprint, len(orphans)),
 		},
@@ -205,7 +181,7 @@ func (s *Service) buildPersistableMempoolSnapshot() (livePersistedMempoolSnapsho
 		}
 		snapshot.Orphans[orphan.TxID] = orphan
 	}
-	return snapshot, true
+	return snapshot
 }
 
 func buildStoredMempoolDelta(current livePersistedMempoolSnapshot, previous persistedMempoolState) (storage.StoredMempoolStateDelta, bool) {
@@ -416,7 +392,7 @@ func (s *Service) reloadPersistedMempool() error {
 	if !ok {
 		return nil
 	}
-	if stored.TipHeight == tip.Height && stored.TipHash == tip.TipHash {
+	if stored.TipHeight == tip.Height && stored.TipHash == tip.TipHash && stored.Policy == s.pool.Config() {
 		if err := s.pool.RestorePersistedState(accepted, orphans); err != nil {
 			return err
 		}
@@ -450,7 +426,7 @@ func (s *Service) reloadPersistedMempool() error {
 		reprocess = append(reprocess, orphan.Tx)
 	}
 	admissions, errs, acceptedTxs := s.reprocessTransactions(reprocess, "mempool_reload", false)
-	s.logger.Info("reprocessed persisted mempool against current tip",
+	s.logger.Info("reprocessed persisted mempool against current tip and policy",
 		slog.Int("submitted", len(reprocess)),
 		slog.Int("accepted", countAcceptedAdmissions(admissions)),
 		slog.Int("rejected", countNonNilErrors(errs)),
@@ -472,6 +448,7 @@ func persistedStateFromStoredMempool(stored *storage.StoredMempoolState, entries
 			Profile:   stored.Profile,
 			TipHeight: stored.TipHeight,
 			TipHash:   stored.TipHash,
+			Policy:    stored.Policy,
 		},
 		Entries: make(map[[32]byte]persistedMempoolEntryFingerprint, len(entries)),
 		Orphans: make(map[[32]byte]persistedMempoolOrphanFingerprint, len(orphans)),

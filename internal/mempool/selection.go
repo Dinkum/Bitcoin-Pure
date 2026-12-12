@@ -2,7 +2,7 @@ package mempool
 
 import (
 	"bytes"
-	"container/heap"
+
 	"math/bits"
 	"sort"
 	"sync"
@@ -29,25 +29,15 @@ type packageCandidate struct {
 	Size    int
 }
 
-// packageCandidateView freezes a frontier candidate into immutable snapshots so
-// block-template assembly can run outside the mempool lock. The entire view is
-// cached per mempool epoch, so repeated selections do not keep rebuilding it.
-type packageCandidateView struct {
-	TxID    [32]byte
-	Entries []SnapshotEntry
-	Fee     uint64
-	Size    int
-}
-
+// Each transaction is frozen once per epoch. Packages share read-only
+// references to common ancestors while selection runs outside the pool lock.
 type selectionSnapshot struct {
-	candidates       []packageCandidateView
-	wakeByEntry      map[[32]byte][]int
-	hasSharedEntries bool
+	candidates  [][]*SnapshotEntry
+	wakeByEntry map[[32]byte][]int
 }
 
 type selectionCache struct {
-	epoch    uint64
-	frontier candidateHeap
+	frontier map[[32]byte]packageCandidate
 	snapshot *selectionSnapshot
 }
 
@@ -112,15 +102,6 @@ func (s *selectionScratch) resetSeenPackageClaims() {
 	s.seenPackageClaimOrder = s.seenPackageClaimOrder[:0]
 }
 
-// candidateHeap keeps the package frontier incrementally ordered without
-// reindexing the full tail on every insert or removal. Block assembly still
-// materializes an ordered snapshot when it needs to walk the frontier end to
-// end, but churn-heavy admission updates now stay O(log n).
-type candidateHeap struct {
-	items   []packageCandidate
-	indexes map[[32]byte]int
-}
-
 // SelectForBlock preserves the caller's committed UTXO map and keeps selection
 // state inside an overlay, so read-only callers do not pay for a full clone.
 func (p *Pool) SelectForBlock(chainUtxos consensus.UtxoSet, rules consensus.ConsensusRules, maxTxBytes int) ([]SnapshotEntry, uint64) {
@@ -138,105 +119,62 @@ func (p *Pool) SelectForBlockOverlay(baseUtxos consensus.UtxoSet, rules consensu
 	return p.selectForBlock(baseUtxos, rules, maxTxBytes, snapshot)
 }
 
-// SelectForBlockOverlayWithLookup builds block candidates against a generic
-// committed-chain lookup and returns the post-selection overlay.
-// SelectForBlockOverlayWithLookupLimit is used by benchmark-only template
-// builders that need a stable transaction count per synthetic block. A zero
-// maxTxs preserves normal miner selection behavior.
+// SelectForBlockOverlayWithLookupLimit builds a template from the committed
+// chain lookup. A zero transaction limit leaves only the byte budget.
 func (p *Pool) SelectForBlockOverlayWithLookupLimit(baseLookup consensus.UtxoLookup, context consensus.TxValidationContext, rules consensus.ConsensusRules, maxTxBytes int, maxTxs int) ([]SnapshotEntry, uint64, *consensus.UtxoOverlay) {
 	p.mu.Lock()
 	snapshot := p.selectionSnapshotLocked()
 	p.mu.Unlock()
-	return p.selectForBlockWithLookup(baseLookup, context, rules, maxTxBytes, maxTxs, snapshot)
-}
-
-func (p *Pool) selectForBlock(baseUtxos consensus.UtxoSet, rules consensus.ConsensusRules, maxTxBytes int, snapshot selectionSnapshot) ([]SnapshotEntry, uint64, *consensus.UtxoOverlay) {
-	preBlockUtxos := consensus.LookupFromSet(baseUtxos)
-	overlay := consensus.NewUtxoOverlay(baseUtxos)
-	scratch := borrowSelectionScratch()
-	defer releaseSelectionScratch(scratch)
-	selected := make([]SnapshotEntry, 0, len(snapshot.candidates))
-	included := scratch.included
-	claimed := scratch.claimed
-	usedBytes := 0
-	var totalFees uint64
-	p.runSelectionSnapshot(snapshot, scratch, included, func(filtered []SnapshotEntry, filteredSize int, filteredFee uint64) bool {
-		if maxTxBytes > 0 && usedBytes+filteredSize > maxTxBytes {
-			return false
-		}
-		if !p.meetsRelayFloor(filteredFee, filteredSize) {
-			return false
-		}
-		packageFees, ok := applyCandidatePackageSnapshot(preBlockUtxos, overlay, claimed, filtered, scratch, consensus.TxValidationContext{Params: consensus.MainnetParams()}, rules)
-		if !ok {
-			return false
-		}
-		usedBytes += filteredSize
-		totalFees += packageFees
-		for _, entry := range filtered {
-			included[entry.TxID] = struct{}{}
-			selected = append(selected, entry)
-		}
-		return true
-	})
-
-	sortSnapshotEntriesByTxID(selected)
-	return selected, totalFees, overlay
-}
-
-func (p *Pool) selectForBlockWithLookup(baseLookup consensus.UtxoLookup, context consensus.TxValidationContext, rules consensus.ConsensusRules, maxTxBytes int, maxTxs int, snapshot selectionSnapshot) ([]SnapshotEntry, uint64, *consensus.UtxoOverlay) {
-	preBlockUtxos := baseLookup
 	overlay := consensus.NewUtxoOverlayWithLookup(consensus.LookupWithErrFromLookup(baseLookup))
-	scratch := borrowSelectionScratch()
-	defer releaseSelectionScratch(scratch)
-	selected := make([]SnapshotEntry, 0, len(snapshot.candidates))
-	included := scratch.included
-	claimed := scratch.claimed
-	usedBytes := 0
-	var totalFees uint64
-	p.runSelectionSnapshot(snapshot, scratch, included, func(filtered []SnapshotEntry, filteredSize int, filteredFee uint64) bool {
-		if maxTxs > 0 && len(selected)+len(filtered) > maxTxs {
-			return false
-		}
-		if maxTxBytes > 0 && usedBytes+filteredSize > maxTxBytes {
-			return false
-		}
-		if !p.meetsRelayFloor(filteredFee, filteredSize) {
-			return false
-		}
-		packageFees, ok := applyCandidatePackageSnapshot(preBlockUtxos, overlay, claimed, filtered, scratch, context, rules)
-		if !ok {
-			return false
-		}
-		usedBytes += filteredSize
-		totalFees += packageFees
-		for _, entry := range filtered {
-			included[entry.TxID] = struct{}{}
-			selected = append(selected, entry)
-		}
-		return true
-	})
-
-	sortSnapshotEntriesByTxID(selected)
-	return selected, totalFees, overlay
+	selected, fees := p.selectPackages(snapshot, baseLookup, overlay, context, rules, maxTxBytes, maxTxs, nil)
+	return selected, fees, overlay
 }
 
-// AppendForBlockOverlay extends a previously-built tentative block state
-// without forcing the caller to materialize a full post-selection UTXO map.
-func (p *Pool) AppendForBlockOverlay(preBlockUtxos consensus.UtxoSet, currentUtxos *consensus.UtxoOverlay, rules consensus.ConsensusRules, maxTxBytes int, selected []SnapshotEntry) ([]SnapshotEntry, uint64) {
-	return p.AppendForBlockOverlayWithLookup(consensus.LookupFromSet(preBlockUtxos), currentUtxos, consensus.TxValidationContext{Params: consensus.MainnetParams()}, rules, maxTxBytes, selected)
+func (p *Pool) selectForBlock(base consensus.UtxoSet, rules consensus.ConsensusRules, maxTxBytes int, snapshot selectionSnapshot) ([]SnapshotEntry, uint64, *consensus.UtxoOverlay) {
+	overlay := consensus.NewUtxoOverlay(base)
+	selected, fees := p.selectPackages(snapshot, consensus.LookupFromSet(base), overlay, consensus.TxValidationContext{Params: consensus.MainnetParams()}, rules, maxTxBytes, 0, nil)
+	return selected, fees, overlay
 }
 
-// AppendForBlockOverlayWithLookup extends a tentative block state against an
-// immutable committed-chain lookup without forcing callers to materialize that
-// base view as a full map first.
-func (p *Pool) AppendForBlockOverlayWithLookup(preBlockLookup consensus.UtxoLookup, currentUtxos *consensus.UtxoOverlay, context consensus.TxValidationContext, rules consensus.ConsensusRules, maxTxBytes int, selected []SnapshotEntry) ([]SnapshotEntry, uint64) {
+func (p *Pool) AppendForBlockOverlay(base consensus.UtxoSet, current *consensus.UtxoOverlay, rules consensus.ConsensusRules, maxTxBytes int, selected []SnapshotEntry) ([]SnapshotEntry, uint64) {
 	p.mu.Lock()
 	snapshot := p.selectionSnapshotLocked()
 	p.mu.Unlock()
+	return p.selectPackages(snapshot, consensus.LookupFromSet(base), current, consensus.TxValidationContext{Params: consensus.MainnetParams()}, rules, maxTxBytes, 0, selected)
+}
+
+// TryExtendTemplate leaves the overlay untouched when a new package could
+// displace a cheaper one or when a selected transaction has left the pool.
+func (p *Pool) TryExtendTemplate(base consensus.UtxoLookup, current *consensus.UtxoOverlay, context consensus.TxValidationContext, rules consensus.ConsensusRules, maxBytes int, selected []SnapshotEntry) ([]SnapshotEntry, uint64, bool) {
+	snapshot, ok := p.extensionSnapshot(maxBytes, selected)
+	if !ok || len(snapshot.candidates) == 0 {
+		return nil, 0, ok
+	}
+	added, fees := p.selectPackages(snapshot, base, current, context, rules, maxBytes, 0, selected)
+	return added, fees, true
+}
+
+func (p *Pool) extensionSnapshot(maxBytes int, selected []SnapshotEntry) (selectionSnapshot, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stats.bytes > maxBytes {
+		return selectionSnapshot{}, false
+	}
+	for _, entry := range selected {
+		if _, ok := p.entries[entry.TxID]; !ok {
+			return selectionSnapshot{}, false
+		}
+	}
+	if len(selected) == len(p.entries) {
+		return selectionSnapshot{}, true
+	}
+	return p.selectionSnapshotLocked(), true
+}
+
+func (p *Pool) selectPackages(snapshot selectionSnapshot, preBlockLookup consensus.UtxoLookup, currentUtxos *consensus.UtxoOverlay, context consensus.TxValidationContext, rules consensus.ConsensusRules, maxTxBytes, maxTxs int, selected []SnapshotEntry) ([]SnapshotEntry, uint64) {
 	scratch := borrowSelectionScratch()
 	defer releaseSelectionScratch(scratch)
-	appendOnly := make([]SnapshotEntry, 0, len(snapshot.candidates))
+	appendOnly := make([]SnapshotEntry, 0, max(0, len(snapshot.candidates)-len(selected)))
 	included := scratch.included
 	claimed := scratch.claimed
 	usedBytes := 0
@@ -250,6 +188,9 @@ func (p *Pool) AppendForBlockOverlayWithLookup(preBlockLookup consensus.UtxoLook
 	var totalFees uint64
 
 	p.runSelectionSnapshot(snapshot, scratch, included, func(filtered []SnapshotEntry, filteredSize int, filteredFee uint64) bool {
+		if maxTxs > 0 && len(selected)+len(appendOnly)+len(filtered) > maxTxs {
+			return false
+		}
 		if maxTxBytes > 0 && usedBytes+filteredSize > maxTxBytes {
 			return false
 		}
@@ -276,13 +217,7 @@ func (p *Pool) AppendForBlockOverlayWithLookup(preBlockLookup consensus.UtxoLook
 func (p *Pool) AppendForBlock(preBlockUtxos consensus.UtxoSet, currentUtxos consensus.UtxoSet, rules consensus.ConsensusRules, maxTxBytes int, selected []SnapshotEntry) ([]SnapshotEntry, uint64) {
 	overlay := consensus.NewUtxoOverlay(currentUtxos)
 	appendOnly, totalFees := p.AppendForBlockOverlay(preBlockUtxos, overlay, rules, maxTxBytes, selected)
-	finalUtxos := overlay.Materialize()
-	for outPoint := range currentUtxos {
-		delete(currentUtxos, outPoint)
-	}
-	for outPoint, entry := range finalUtxos {
-		currentUtxos[outPoint] = entry
-	}
+	overlay.ApplyToSet(currentUtxos)
 	return appendOnly, totalFees
 }
 
@@ -290,14 +225,19 @@ func (p *Pool) SelectionCandidateCount() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if p.selection != nil {
-		return p.selection.frontier.Len()
+		return len(p.selection.frontier)
 	}
 	return len(p.entries)
 }
 
 func (p *Pool) cachedPackageCandidatesLocked() []packageCandidate {
 	p.ensureSelectionLocked()
-	return p.selection.frontier.ordered()
+	ordered := make([]packageCandidate, 0, len(p.selection.frontier))
+	for _, c := range p.selection.frontier {
+		ordered = append(ordered, c)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return candidateLess(ordered[i], ordered[j]) })
+	return ordered
 }
 
 func (p *Pool) selectionSnapshotLocked() selectionSnapshot {
@@ -305,33 +245,38 @@ func (p *Pool) selectionSnapshotLocked() selectionSnapshot {
 		return *p.selection.snapshot
 	}
 	live := p.cachedPackageCandidatesLocked()
-	snapshot := selectionSnapshot{
-		candidates:  make([]packageCandidateView, 0, len(live)),
-		wakeByEntry: make(map[[32]byte][]int, len(p.entries)),
-	}
+	snapshot := selectionSnapshot{candidates: make([][]*SnapshotEntry, 0, len(live))}
+	references := 0
 	for _, candidate := range live {
-		view := packageCandidateView{
-			TxID:    candidate.TxID,
-			Entries: make([]SnapshotEntry, 0, len(candidate.Entries)),
-			Fee:     candidate.Fee,
-			Size:    candidate.Size,
-		}
+		references += len(candidate.Entries)
+	}
+	var frozen map[*Entry]*SnapshotEntry
+	// Each transaction heads one candidate. Extra references are ancestors.
+	if references > len(live) {
+		frozen = make(map[*Entry]*SnapshotEntry, len(live))
+		snapshot.wakeByEntry = make(map[[32]byte][]int, len(live))
+	}
+	entries := make([]SnapshotEntry, 0, len(live))
+	links := make([]*SnapshotEntry, 0, references)
+	for i, candidate := range live {
+		start := len(links)
 		for _, entry := range candidate.Entries {
-			view.Entries = append(view.Entries, selectionSnapshotForEntry(entry))
-		}
-		idx := len(snapshot.candidates)
-		snapshot.candidates = append(snapshot.candidates, view)
-		for _, entry := range view.Entries {
-			wake := append(snapshot.wakeByEntry[entry.TxID], idx)
-			snapshot.wakeByEntry[entry.TxID] = wake
-			if len(wake) > 1 {
-				snapshot.hasSharedEntries = true
+			view := frozen[entry]
+			if view == nil {
+				entries = append(entries, selectionSnapshotForEntry(entry))
+				view = &entries[len(entries)-1]
+				if frozen != nil {
+					frozen[entry] = view
+				}
+			}
+			links = append(links, view)
+			if frozen != nil {
+				snapshot.wakeByEntry[entry.TxID] = append(snapshot.wakeByEntry[entry.TxID], i)
 			}
 		}
+		snapshot.candidates = append(snapshot.candidates, links[start:len(links):len(links)])
 	}
-	if p.selection != nil {
-		p.selection.snapshot = &snapshot
-	}
+	p.selection.snapshot = &snapshot
 	return snapshot
 }
 
@@ -367,16 +312,16 @@ func (p *Pool) ensureSelectionLocked() {
 }
 
 func (p *Pool) rebuildSelectionLocked() {
-	frontier := candidateHeap{indexes: make(map[[32]byte]int, len(p.entries))}
+	frontier := make(map[[32]byte]packageCandidate, len(p.entries))
 	for _, entry := range p.entries {
 		candidate := p.candidateForTxLocked(entry.TxID)
 		if len(candidate.Entries) == 0 {
 			continue
 		}
-		heap.Push(&frontier, candidate)
+		frontier[candidate.TxID] = candidate
 	}
 	p.selection = &selectionCache{
-		epoch:    p.epoch,
+
 		frontier: frontier,
 	}
 }
@@ -386,10 +331,10 @@ func (p *Pool) upsertSelectionCandidateLocked(txid [32]byte) {
 	p.selection.snapshot = nil
 	candidate := p.candidateForTxLocked(txid)
 	if len(candidate.Entries) == 0 {
-		p.selection.frontier.remove(txid)
+		delete(p.selection.frontier, txid)
 		return
 	}
-	p.selection.frontier.upsert(candidate)
+	p.selection.frontier[txid] = candidate
 }
 
 func (p *Pool) removeSelectionCandidatesLocked(remove map[[32]byte]struct{}) {
@@ -398,7 +343,7 @@ func (p *Pool) removeSelectionCandidatesLocked(remove map[[32]byte]struct{}) {
 	}
 	p.selection.snapshot = nil
 	for txid := range remove {
-		p.selection.frontier.remove(txid)
+		delete(p.selection.frontier, txid)
 	}
 }
 
@@ -415,15 +360,15 @@ func (p *Pool) candidateForTxLocked(txid [32]byte) packageCandidate {
 	return candidate
 }
 
-func filterCandidateEntriesInto(scratch *selectionScratch, candidate packageCandidateView, included map[[32]byte]struct{}) ([]SnapshotEntry, int, uint64) {
+func filterCandidateEntriesInto(scratch *selectionScratch, candidate []*SnapshotEntry, included map[[32]byte]struct{}) ([]SnapshotEntry, int, uint64) {
 	filtered := scratch.filtered[:0]
 	size := 0
 	var fee uint64
-	for _, entry := range candidate.Entries {
+	for _, entry := range candidate {
 		if _, ok := included[entry.TxID]; ok {
 			continue
 		}
-		filtered = append(filtered, entry)
+		filtered = append(filtered, *entry)
 		size += entry.Size
 		fee += entry.Fee
 	}
@@ -499,7 +444,7 @@ func (p *Pool) runSelectionSnapshot(snapshot selectionSnapshot, scratch *selecti
 	if len(snapshot.candidates) == 0 {
 		return
 	}
-	if !snapshot.hasSharedEntries {
+	if snapshot.wakeByEntry == nil {
 		for _, candidate := range snapshot.candidates {
 			filtered, filteredSize, filteredFee := filterCandidateEntriesInto(scratch, candidate, included)
 			if len(filtered) == 0 {
@@ -560,60 +505,4 @@ func candidateLess(left, right packageCandidate) bool {
 		return left.Fee > right.Fee
 	}
 	return bytes.Compare(left.TxID[:], right.TxID[:]) < 0
-}
-
-func (h candidateHeap) Len() int {
-	return len(h.items)
-}
-
-func (h candidateHeap) Less(i, j int) bool {
-	return candidateLess(h.items[i], h.items[j])
-}
-
-func (h candidateHeap) Swap(i, j int) {
-	h.items[i], h.items[j] = h.items[j], h.items[i]
-	h.indexes[h.items[i].TxID] = i
-	h.indexes[h.items[j].TxID] = j
-}
-
-func (h *candidateHeap) Push(x any) {
-	candidate := x.(packageCandidate)
-	h.items = append(h.items, candidate)
-	h.indexes[candidate.TxID] = len(h.items) - 1
-}
-
-func (h *candidateHeap) Pop() any {
-	last := len(h.items) - 1
-	candidate := h.items[last]
-	h.items = h.items[:last]
-	delete(h.indexes, candidate.TxID)
-	return candidate
-}
-
-func (h *candidateHeap) ordered() []packageCandidate {
-	ordered := append([]packageCandidate(nil), h.items...)
-	sort.Slice(ordered, func(i, j int) bool {
-		return candidateLess(ordered[i], ordered[j])
-	})
-	return ordered
-}
-
-func (h *candidateHeap) remove(txid [32]byte) {
-	idx, ok := h.indexes[txid]
-	if !ok {
-		return
-	}
-	heap.Remove(h, idx)
-}
-
-func (h *candidateHeap) upsert(candidate packageCandidate) {
-	if idx, ok := h.indexes[candidate.TxID]; ok {
-		prev := h.items[idx]
-		h.items[idx] = candidate
-		if candidateLess(candidate, prev) || candidateLess(prev, candidate) {
-			heap.Fix(h, idx)
-		}
-		return
-	}
-	heap.Push(h, candidate)
 }

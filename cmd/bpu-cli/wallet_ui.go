@@ -38,26 +38,36 @@ type walletFanoutResult struct {
 }
 
 func submitWalletSendPlan(store *wallet.Store, client *cliRPCClient, walletName string, plan wallet.SendPlan) (walletSubmitResult, error) {
-	if err := store.MarkSubmitted(walletName, plan.TransactionID, plan.Transaction, plan.Inputs, plan.ChangeAddress); err != nil {
+	return submitWalletTransaction(store, client, walletName, plan.SignedTransaction, plan.Inputs, plan.ChangeAddress, nil)
+}
+
+func submitWalletTransaction(store *wallet.Store, client *cliRPCClient, walletName string, signed wallet.SignedTransaction, inputs []wallet.SelectedInput, change *wallet.Address, parent *[32]byte) (walletSubmitResult, error) {
+	// Reserve inputs before broadcasting. A transport failure leaves the
+	// outcome unknown, so only a definite rejection releases the reservation.
+	if err := store.MarkSubmitted(walletName, signed.TransactionID, signed.Transaction, inputs, change); err != nil {
 		return walletSubmitResult{}, err
 	}
 	var result walletSubmitResult
-	if err := client.Call("submittx", map[string]string{"hex": plan.TransactionHex}, &result); err != nil {
+	if err := client.Call("submittx", map[string]string{"hex": signed.TransactionHex}, &result); err != nil {
 		var remoteErr cliRPCRemoteError
 		if errors.As(err, &remoteErr) {
-			return walletSubmitResult{}, forgetFailedWalletSend(store, walletName, plan.TransactionID, err)
+			return walletSubmitResult{}, forgetFailedWalletSend(store, walletName, signed.TransactionID, err)
 		}
 		return walletSubmitResult{}, err
 	}
 	reportedTxID, err := decodeHex32(result.TxID)
 	if err != nil {
-		return walletSubmitResult{}, forgetFailedWalletSend(store, walletName, plan.TransactionID, err)
+		return walletSubmitResult{}, forgetFailedWalletSend(store, walletName, signed.TransactionID, err)
 	}
-	if reportedTxID != plan.TransactionID {
-		return walletSubmitResult{}, forgetFailedWalletSend(store, walletName, plan.TransactionID, fmt.Errorf("submitted txid mismatch: planned %x, node returned %s", plan.TransactionID, result.TxID))
+	if reportedTxID != signed.TransactionID {
+		return walletSubmitResult{}, forgetFailedWalletSend(store, walletName, signed.TransactionID, fmt.Errorf("submitted txid mismatch: planned %x, node returned %s", signed.TransactionID, result.TxID))
 	}
 	if result.Orphaned {
-		return walletSubmitResult{}, forgetFailedWalletSend(store, walletName, plan.TransactionID, fmt.Errorf("node stored transaction %s as an orphan; the node is missing at least one input", result.TxID))
+		cause := fmt.Errorf("node stored transaction %s as an orphan because an input is missing", result.TxID)
+		if parent != nil {
+			cause = fmt.Errorf("node stored CPFP child %s as an orphan because parent %x is unavailable", result.TxID, *parent)
+		}
+		return walletSubmitResult{}, forgetFailedWalletSend(store, walletName, signed.TransactionID, cause)
 	}
 	return result, nil
 }
@@ -534,7 +544,7 @@ func promptWalletFeeQuoteInteractive(in io.Reader, out io.Writer, info *node.Mem
 		}
 	}
 	reader := bufio.NewReader(in)
-	fmt.Fprintln(out, "fee target")
+	fmt.Fprintln(out, "fee target (estimated from recent blocks and pending transactions)")
 	if info != nil {
 		fmt.Fprintf(out, "  mempool  %s\n", formatWalletMempoolSummary(*info))
 	}
@@ -678,7 +688,7 @@ func walletFeeQuoteRows(quote *walletFeeQuote) []walletActionRow {
 		return nil
 	}
 	rows := []walletActionRow{
-		{label: "target", value: fmt.Sprintf("%s (%s)", quote.Label, formatWalletTargetSummary(quote))},
+		{label: "estimated target", value: fmt.Sprintf("%s (%s)", quote.Label, formatWalletTargetSummary(quote))},
 	}
 	if quote.Mempool != nil {
 		rows = append(rows, walletActionRow{label: "market", value: formatWalletMempoolSummary(*quote.Mempool)})

@@ -210,21 +210,18 @@ func TestRenderPerformanceSectionShowsCountersGaugesAndLatency(t *testing.T) {
 }
 
 func TestRenderTPSChartUsesBlockThroughputLayout(t *testing.T) {
-	section := renderTPSChart(dashboardTPSChart{
-		Label: "THROUGHPUT (BY BLOCK)",
-		Blocks: []dashboardThroughputBlock{
-			{TxCount: 121, BarWidth: 12},
-			{TxCount: 167, BarWidth: 17},
-			{TxCount: 38, BarWidth: 4},
-			{TxCount: 241, BarWidth: 24},
-			{TxCount: 92, BarWidth: 9},
-			{TxCount: 184, Candidate: true, BarWidth: 18},
-		},
-		TotalTx:     843,
-		AvgTPS:      0.23,
-		AvgTxPerBlk: 140.5,
-	})
-
+	blocks := []dashboardBlockPage{}
+	for i, n := range []int{121, 167, 38, 241, 92} {
+		blocks = append(blocks, dashboardBlockPage{Height: uint64(i + 1), TxCount: n + 1})
+	}
+	svc := &Service{}
+	spacing := dashboardPowSummary{TargetSpacing: 600 * time.Second}
+	base := svc.dashboardTPSChartFromBlocks(blocks, spacing, -1)
+	withCandidate := svc.dashboardTPSChartFromBlocks(blocks, spacing, 184)
+	if base.TotalTx != 659 || base.TotalTx != withCandidate.TotalTx || base.AvgTPS != withCandidate.AvgTPS || base.AvgTxPerBlk != withCandidate.AvgTxPerBlk {
+		t.Fatal("unconfirmed transactions changed confirmed counts")
+	}
+	section := renderTPSChart(withCandidate)
 	for _, want := range []string{
 		"121 tx  |",
 		"167 tx  |",
@@ -232,8 +229,8 @@ func TestRenderTPSChartUsesBlockThroughputLayout(t *testing.T) {
 		"241 tx  |",
 		"92 tx  |",
 		"184 tx* |",
-		"843 tx total over last 6 blocks (0.23 avg TPS)",
-		"140.5 tx avg/block",
+		"659 tx total over last 5 blocks (0.22 TPS at target spacing)",
+		"131.8 tx avg/block",
 		"* candidate block",
 	} {
 		if !strings.Contains(section, want) {

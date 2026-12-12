@@ -7,6 +7,7 @@ import (
 	"bitcoin-pure/internal/storage"
 	"bitcoin-pure/internal/types"
 	"testing"
+	"time"
 )
 
 func TestMempoolContextRecheckIsReorgOnly(t *testing.T) {
@@ -536,5 +537,73 @@ func TestReorgReprocessesDisconnectedBranchTransactions(t *testing.T) {
 	}
 	if got := svc.pool.Count(); got != 1 {
 		t.Fatalf("mempool count after reorg = %d, want 1", got)
+	}
+}
+
+func TestSameTipReloadAppliesSmallerMempoolLimit(t *testing.T) {
+	s := regressionService(t)
+	matureGenesisForNodeTest(t, s)
+	tx := spendTxForNodeTest(t, 7, types.OutPoint{TxID: consensus.TxID(&s.genesis.Txs[0])}, 50, 8, 1)
+	if _, err := s.SubmitTx(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := s.cfg
+	cfg.MaxMempoolBytes = tx.EncodedLen() - 1
+	reopened, err := OpenService(cfg, s.genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := reopened.MempoolInfo(); got.Count != 0 || got.Bytes > got.MaxBytes {
+		t.Fatalf("restored over limit %+v", got)
+	}
+	if stored, err := reopened.chainState.Store().LoadMempoolState(); stored != nil || err != nil {
+		t.Fatalf("stale checkpoint %+v error %v", stored, err)
+	}
+}
+
+func TestMempoolCheckpointWaitsForBlockCleanup(t *testing.T) {
+	s := regressionService(t)
+	matureGenesisForNodeTest(t, s)
+	tx := spendTxForNodeTest(t, 7, types.OutPoint{TxID: consensus.TxID(&s.genesis.Txs[0])}, 50, 8, 1)
+	if _, err := s.SubmitTx(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flushMempoolPersistence(); err != nil {
+		t.Fatal(err)
+	}
+	chain := s.chainState.ChainState()
+	height := *chain.TipHeight()
+	cb := coinbaseTxForHeight(height+1, []types.TxOutput{types.NewXOnlyOutput(1, nodeSignerPubKey(9))})
+	block := blockWithTxsForNodeTest(t, height, *chain.TipHeader(), chain.UTXOs(), []types.Transaction{cb, tx}, chain.TipHeader().Timestamp+600)
+	s.blockApplyMu.Lock()
+	s.stateMu.Lock()
+	_, _, transition, err := s.applyBlockAndHeaderLocked(&block)
+	s.stateMu.Unlock()
+	if err != nil {
+		s.blockApplyMu.Unlock()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.flushMempoolPersistence() }()
+	select {
+	case err := <-done:
+		s.blockApplyMu.Unlock()
+		t.Fatalf("checkpoint completed before cleanup %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	err = s.handleCommittedBranchTransition(transition, true)
+	s.blockApplyMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := s.chainState.Store().LoadMempoolState(); stored != nil || err != nil {
+		t.Fatalf("confirmed transaction survived checkpoint %+v error %v", stored, err)
 	}
 }

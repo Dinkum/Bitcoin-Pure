@@ -2,6 +2,8 @@ package consensus
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1569,6 +1571,14 @@ func MineHeader(header types.BlockHeader, params ChainParams) (types.BlockHeader
 }
 
 func MineHeaderInterruptible(header types.BlockHeader, params ChainParams, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
+	return MineHeaderRange(header, params, math.MaxUint64, shouldContinue)
+}
+
+// MineHeaderRange searches from header.Nonce through last, inclusive.
+func MineHeaderRange(header types.BlockHeader, params ChainParams, last uint64, shouldContinue func(uint64) bool) (types.BlockHeader, bool, error) {
+	if header.Nonce > last {
+		return types.BlockHeader{}, false, ErrMiningNonceExhausted
+	}
 	target, err := compactToTarget(header.NBits)
 	if err != nil {
 		return types.BlockHeader{}, false, err
@@ -1582,17 +1592,33 @@ func MineHeaderInterruptible(header types.BlockHeader, params ChainParams, shoul
 	}
 	targetBytes := targetToHashBytes(target)
 	encoded := encodeHeaderFixed(header)
+	// Only the last SHA-256 block contains the nonce. Save the state after
+	// the two complete blocks and discard it when this header changes.
+	const prefix = 2 * sha256.BlockSize
+	digest := sha256.New()
+	digest.Write(encoded[:prefix])
+	state, err := digest.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		return types.BlockHeader{}, false, err
+	}
+	restore := digest.(encoding.BinaryUnmarshaler)
+	var first [sha256.Size]byte
 	for nonce := header.Nonce; ; nonce++ {
-		if shouldContinue != nil && nonce&0x0fff == 0 && !shouldContinue(nonce) {
+		if shouldContinue != nil && (nonce-header.Nonce)&0x0fff == 0 && !shouldContinue(nonce) {
 			return types.BlockHeader{}, false, nil
 		}
 		binary.LittleEndian.PutUint64(encoded[144:152], nonce)
-		hash := crypto.Sha256d(encoded[:])
+		if err := restore.UnmarshalBinary(state); err != nil {
+			return types.BlockHeader{}, false, err
+		}
+		digest.Write(encoded[prefix:])
+		digest.Sum(first[:0])
+		hash := crypto.Sha256(first[:])
 		if bytes.Compare(hash[:], targetBytes[:]) <= 0 {
 			header.Nonce = nonce
 			return header, true, nil
 		}
-		if nonce == math.MaxUint64 {
+		if nonce == last {
 			break
 		}
 	}

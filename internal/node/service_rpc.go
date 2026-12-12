@@ -582,10 +582,10 @@ func (s *Service) rpcGetFilterCheckpoint(params rpcGetFilterCheckpointParams) (C
 }
 
 func (s *Service) rpcGetMempool() (rpcGetMempoolResult, error) {
-	entries := s.pool.SnapshotShared()
-	out := make(rpcGetMempoolResult, 0, len(entries))
-	for _, entry := range entries {
-		out = append(out, hex.EncodeToString(entry.TxID[:]))
+	ids := s.pool.SortedTxIDs()
+	out := make(rpcGetMempoolResult, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, hex.EncodeToString(id[:]))
 	}
 	return out, nil
 }

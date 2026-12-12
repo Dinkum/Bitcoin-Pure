@@ -406,7 +406,7 @@ func runWalletFee(args []string) error {
 	if err != nil {
 		return walletRPCError(err, cfg, *rpcAddr)
 	}
-	fmt.Println("fee estimate")
+	fmt.Println("fee estimate based on recent blocks and pending transactions")
 	fmt.Printf("target_blocks: %d\n", *targetBlocks)
 	fmt.Printf("fee_rate: %d atoms/B\n", feePerByte)
 	estimatedFee := feePerByte * uint64(*txBytes)
@@ -938,30 +938,9 @@ func runWalletCPFP(args []string) error {
 	if err := maybeConfirmWalletAction(withWalletContext(renderCPFPPreview(plan, feeQuote), cfg, resolveRPCAddr(cfg, *rpcAddr)), *yes); err != nil {
 		return err
 	}
-	if err := store.MarkSubmitted(*from, plan.TransactionID, plan.Transaction, []wallet.SelectedInput{plan.Input}, &plan.SweepAddress); err != nil {
-		return err
-	}
-	var result struct {
-		TxID     string `json:"txid"`
-		Fee      uint64 `json:"fee"`
-		Orphaned bool   `json:"orphaned"`
-	}
-	if err := client.Call("submittx", map[string]string{"hex": plan.TransactionHex}, &result); err != nil {
-		var remoteErr cliRPCRemoteError
-		if errors.As(err, &remoteErr) {
-			return forgetFailedWalletSend(store, *from, plan.TransactionID, err)
-		}
-		return err
-	}
-	reportedTxID, err := decodeHex32(result.TxID)
+	result, err := submitWalletTransaction(store, client, *from, plan.SignedTransaction, []wallet.SelectedInput{plan.Input}, &plan.SweepAddress, &plan.ParentTxID)
 	if err != nil {
-		return forgetFailedWalletSend(store, *from, plan.TransactionID, err)
-	}
-	if reportedTxID != plan.TransactionID {
-		return forgetFailedWalletSend(store, *from, plan.TransactionID, fmt.Errorf("submitted txid mismatch: planned %x, node returned %s", plan.TransactionID, result.TxID))
-	}
-	if result.Orphaned {
-		return forgetFailedWalletSend(store, *from, plan.TransactionID, fmt.Errorf("node stored CPFP child %s as an orphan; parent %x is not currently spendable by the node", result.TxID, plan.ParentTxID))
+		return err
 	}
 	printWalletAction(renderCPFPResult(plan, result.TxID, feeQuote))
 	return nil

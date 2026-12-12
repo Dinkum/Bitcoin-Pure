@@ -1700,11 +1700,11 @@ func TestWalletIndexesFollowActiveChainAndReorg(t *testing.T) {
 	}
 
 	oldItem := WalletWatchItem{Type: types.OutputXOnlyP2PK, Payload32: [32]byte{7}}
-	oldUTXOs, err := store.WalletUTXOsByWatchItems([]WalletWatchItem{oldItem, oldItem})
+	oldUTXOs, tipHeight, err := store.WalletUTXOsByWatchItems([]WalletWatchItem{oldItem, oldItem})
 	if err != nil {
 		t.Fatalf("WalletUTXOsByWatchItems(genesis): %v", err)
 	}
-	if len(oldUTXOs) != 1 || oldUTXOs[0].OutPoint != genesisOut || oldUTXOs[0].Height != 0 {
+	if tipHeight != 0 || len(oldUTXOs) != 1 || oldUTXOs[0].OutPoint != genesisOut || oldUTXOs[0].Height != 0 {
 		t.Fatalf("genesis wallet utxos = %+v, want one indexed genesis output", oldUTXOs)
 	}
 
@@ -1774,11 +1774,11 @@ func TestWalletIndexesFollowActiveChainAndReorg(t *testing.T) {
 		t.Fatalf("wallet index height = %v, want 1", indexHeight)
 	}
 	branchAItem := WalletWatchItem{Type: types.OutputXOnlyP2PK, Payload32: [32]byte{2}}
-	branchAUTXOs, err := store.WalletUTXOsByWatchItems([]WalletWatchItem{branchAItem})
+	branchAUTXOs, tipHeight, err := store.WalletUTXOsByWatchItems([]WalletWatchItem{branchAItem})
 	if err != nil {
 		t.Fatalf("WalletUTXOsByWatchItems(branch A): %v", err)
 	}
-	if len(branchAUTXOs) != 0 {
+	if tipHeight != 1 || len(branchAUTXOs) != 0 {
 		t.Fatalf("reorged-out wallet utxos = %+v, want none", branchAUTXOs)
 	}
 	branchAActivity, err := store.WalletActivityByWatchItems([]WalletWatchItem{branchAItem}, 10)
@@ -1790,11 +1790,11 @@ func TestWalletIndexesFollowActiveChainAndReorg(t *testing.T) {
 	}
 
 	branchBItem := WalletWatchItem{Type: types.OutputXOnlyP2PK, Payload32: [32]byte{3}}
-	branchBUTXOs, err := store.WalletUTXOsByWatchItems([]WalletWatchItem{branchBItem, branchBItem})
+	branchBUTXOs, tipHeight, err := store.WalletUTXOsByWatchItems([]WalletWatchItem{branchBItem, branchBItem})
 	if err != nil {
 		t.Fatalf("WalletUTXOsByWatchItems(branch B): %v", err)
 	}
-	if len(branchBUTXOs) != 1 || branchBUTXOs[0].OutPoint != spendBOut || branchBUTXOs[0].Height != 1 {
+	if tipHeight != 1 || len(branchBUTXOs) != 1 || branchBUTXOs[0].OutPoint != spendBOut || branchBUTXOs[0].Height != 1 {
 		t.Fatalf("branch B wallet utxos = %+v, want one active output", branchBUTXOs)
 	}
 	branchBActivity, err := store.WalletActivityByWatchItems([]WalletWatchItem{branchBItem, branchBItem}, 10)

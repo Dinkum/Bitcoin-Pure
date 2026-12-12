@@ -153,9 +153,10 @@ type dashboardTxInput struct {
 }
 
 type dashboardTxOutput struct {
-	Index  int
-	Amount uint64
-	PubKey [32]byte
+	Index     int
+	Amount    uint64
+	Type      uint64
+	Payload32 [32]byte
 }
 
 type dashboardPowSummary struct {
@@ -242,11 +243,12 @@ type dashboardMempoolSummary struct {
 }
 
 type dashboardTPSChart struct {
-	Label       string
-	Blocks      []dashboardThroughputBlock
-	TotalTx     int
-	AvgTPS      float64
-	AvgTxPerBlk float64
+	ConfirmedBlocks int
+	Label           string
+	Blocks          []dashboardThroughputBlock
+	TotalTx         int
+	AvgTPS          float64
+	AvgTxPerBlk     float64
 }
 
 type dashboardThroughputBlock struct {
@@ -337,7 +339,7 @@ func (s *Service) buildPublicDashboardView() (*publicDashboardView, error) {
 	}
 	mempoolInfo := s.MempoolInfo()
 	template.FrontierCandidates = mempoolInfo.CandidateFrontier
-	mempoolEntries := s.pool.Snapshot()
+	mempoolEntries := s.pool.SnapshotShared()
 	mempoolTop := s.pool.TopByFee(8)
 	performance := s.PerformanceMetrics()
 	pow := s.dashboardPowSummary(blockWindow.recent)
@@ -470,7 +472,7 @@ func (s *Service) dashboardBlockPage(height uint64, hash [32]byte, previewLimit 
 				txPage.Outputs = append(txPage.Outputs, dashboardTxOutput{
 					Index:  idx,
 					Amount: output.ValueAtoms,
-					PubKey: output.PubKey,
+					Type:   output.Type, Payload32: output.CanonicalPayload32(),
 				})
 			}
 		}
@@ -722,14 +724,12 @@ func (s *Service) dashboardTPSChartFromBlocks(blocks []dashboardBlockPage, pow d
 	}
 	if candidateTxCount >= 0 {
 		chart.Blocks = append(chart.Blocks, dashboardThroughputBlock{TxCount: candidateTxCount, Candidate: true})
-		chart.TotalTx += maxInt(candidateTxCount, 0)
+
 		if candidateTxCount > maxTx {
 			maxTx = candidateTxCount
 		}
 	}
-	if len(chart.Blocks) == 0 {
-		return chart
-	}
+	chart.ConfirmedBlocks = len(ordered)
 	const maxBarWidth = 24
 	for i := range chart.Blocks {
 		if chart.Blocks[i].TxCount <= 0 || maxTx <= 0 {
@@ -741,9 +741,12 @@ func (s *Service) dashboardTPSChartFromBlocks(blocks []dashboardBlockPage, pow d
 		}
 		chart.Blocks[i].BarWidth = width
 	}
-	chart.AvgTxPerBlk = float64(chart.TotalTx) / float64(len(chart.Blocks))
+	if chart.ConfirmedBlocks == 0 {
+		return chart
+	}
+	chart.AvgTxPerBlk = float64(chart.TotalTx) / float64(chart.ConfirmedBlocks)
 	if pow.TargetSpacing > 0 {
-		chart.AvgTPS = float64(chart.TotalTx) / (pow.TargetSpacing.Seconds() * float64(len(chart.Blocks)))
+		chart.AvgTPS = float64(chart.TotalTx) / (pow.TargetSpacing.Seconds() * float64(chart.ConfirmedBlocks))
 	}
 	return chart
 }
@@ -1151,7 +1154,7 @@ func renderTPSChart(chart dashboardTPSChart) string {
 		out.WriteString(fmt.Sprintf(" %3d tx%s |%s\n", block.TxCount, marker, strings.Repeat("#", block.BarWidth)))
 	}
 	out.WriteString("\n")
-	out.WriteString(fmt.Sprintf(" %d tx total over last %d blocks (%.2f avg TPS)\n", chart.TotalTx, len(chart.Blocks), chart.AvgTPS))
+	out.WriteString(fmt.Sprintf(" %d tx total over last %d blocks (%.2f TPS at target spacing)\n", chart.TotalTx, chart.ConfirmedBlocks, chart.AvgTPS))
 	out.WriteString(fmt.Sprintf(" %.1f tx avg/block\n", chart.AvgTxPerBlk))
 	for _, block := range chart.Blocks {
 		if block.Candidate {
@@ -1753,8 +1756,12 @@ func renderTxInputs(tx dashboardTxPage) string {
 func renderTxOutputs(tx dashboardTxPage) string {
 	var out strings.Builder
 	for _, output := range tx.Outputs {
-		out.WriteString(fmt.Sprintf(" vout %-2d  amount %-10s  pubkey  %s\n",
-			output.Index, formatAtoms(output.Amount), shortHexBytes(output.PubKey, 18)))
+		label := "pubkey"
+		if output.Type == types.OutputPQLock32 {
+			label = "ML-DSA-65 lock"
+		}
+		out.WriteString(fmt.Sprintf(" vout %-2d  amount %-10s  %s  %s\n",
+			output.Index, formatAtoms(output.Amount), label, shortHexBytes(output.Payload32, 18)))
 	}
 	return out.String()
 }

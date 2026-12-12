@@ -220,7 +220,7 @@ func OpenService(cfg ServiceConfig, genesis *types.Block) (*Service, error) {
 		nodeID:              nodeID,
 		publicPage:          shouldServePublicDashboard(),
 		stopCh:              make(chan struct{}),
-		mineHeaderFn:        consensus.MineHeaderInterruptible,
+		mineHeaderFn:        consensus.MineHeaderRange,
 		miningTimeFn:        time.Now,
 	}
 	svc.peerMgr = &peerManager{svc: svc}
@@ -391,7 +391,6 @@ func (s *Service) Start(ctx context.Context) error {
 	s.safeGo("mempool-persist-loop", func() {
 		s.mempoolPersistLoop()
 	})
-	s.startFastSyncHistoricalVerification()
 	s.safeGo("node-status-loop", func() {
 		s.nodeStatusLoop()
 	})
@@ -434,30 +433,6 @@ func (s *Service) Start(ctx context.Context) error {
 	case <-s.stopCh:
 		return s.Close()
 	}
-}
-
-func (s *Service) startFastSyncHistoricalVerification() {
-	fastSyncState, err := s.chainState.Store().LoadFastSyncState()
-	if err != nil {
-		s.logger.Warn("failed to inspect fast-sync snapshot state", slog.Any("error", err))
-		return
-	}
-	if fastSyncState == nil {
-		return
-	}
-	// Historical replay runs outside the live chainstate lock and only touches
-	// the retained imported snapshot plus historical block records. The active
-	// node can keep extending above the imported height while this catches up.
-	s.logger.Info("starting background historical snapshot verification",
-		slog.Uint64("height", fastSyncState.SnapshotHeight),
-		slog.String("header_hash", fmt.Sprintf("%x", fastSyncState.SnapshotHeaderHash)),
-	)
-	s.safeGo("snapshot-history-verify", func() {
-		logger := logging.ComponentWith(s.logger, "snapshot")
-		if _, err := VerifyFastSyncSnapshotFromStore(s.chainState.Store(), s.cfg.Profile, s.genesis, logger); err != nil {
-			logger.Warn("background historical snapshot verification failed", slog.Any("error", err))
-		}
-	})
 }
 
 func (s *Service) peerManager() *peerManager {

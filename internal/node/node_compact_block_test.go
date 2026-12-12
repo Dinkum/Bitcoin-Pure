@@ -350,13 +350,13 @@ func TestSelectBlockRelayPlanChoosesExtendedForPoorOverlap(t *testing.T) {
 			},
 		})
 	}
-	if plan := selectBlockRelayPlan(peer, block); plan != blockRelayPlanGrapheneExtended {
+	if plan, _ := selectBlockRelayPlan(peer, block); plan != blockRelayPlanGrapheneExtended {
 		t.Fatalf("relay plan = %d, want extended", plan)
 	}
 	for _, tx := range block.Txs[1:] {
 		peer.noteKnownTxIDs([][32]byte{consensus.TxID(&tx)})
 	}
-	if plan := selectBlockRelayPlan(peer, block); plan != blockRelayPlanCompactFallback {
+	if plan, _ := selectBlockRelayPlan(peer, block); plan != blockRelayPlanCompactFallback {
 		t.Fatalf("relay plan = %d, want compact fallback", plan)
 	}
 }

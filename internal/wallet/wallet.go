@@ -106,6 +106,16 @@ type SelectedInput struct {
 	Address  Address
 }
 
+type SignedTransaction struct {
+	Transaction    types.Transaction
+	TransactionID  [32]byte
+	TransactionHex string
+}
+
+func signedTransaction(tx types.Transaction) SignedTransaction {
+	return SignedTransaction{Transaction: tx, TransactionID: consensus.TxID(&tx), TransactionHex: hex.EncodeToString(tx.Encode())}
+}
+
 type SendPlan struct {
 	WalletName     string
 	ToAddress      string
@@ -117,9 +127,7 @@ type SendPlan struct {
 	EstimatedBytes int
 	Inputs         []SelectedInput
 	ChangeAddress  *Address
-	Transaction    types.Transaction
-	TransactionID  [32]byte
-	TransactionHex string
+	SignedTransaction
 }
 
 type CPFPPlan struct {
@@ -132,9 +140,7 @@ type CPFPPlan struct {
 	EstimatedBytes int
 	Input          SelectedInput
 	SweepAddress   Address
-	Transaction    types.Transaction
-	TransactionID  [32]byte
-	TransactionHex string
+	SignedTransaction
 }
 
 type BalanceSummary struct {
@@ -936,20 +942,17 @@ func (s *Store) buildCPFPPlan(wallet *Wallet, parentTxID [32]byte, input Selecte
 		return CPFPPlan{}, err
 	}
 	tx.Auth.Entries[0] = authEntry
-	txid := consensus.TxID(&tx)
 	return CPFPPlan{
-		WalletName:     wallet.Name,
-		ParentTxID:     parentTxID,
-		Amount:         input.Value - fee,
-		Fee:            fee,
-		FeeRate:        feeRate,
-		InputTotal:     input.Value,
-		EstimatedBytes: estimatedBytes,
-		Input:          input,
-		SweepAddress:   addr,
-		Transaction:    tx,
-		TransactionID:  txid,
-		TransactionHex: hex.EncodeToString(tx.Encode()),
+		WalletName:        wallet.Name,
+		ParentTxID:        parentTxID,
+		Amount:            input.Value - fee,
+		Fee:               fee,
+		FeeRate:           feeRate,
+		InputTotal:        input.Value,
+		EstimatedBytes:    estimatedBytes,
+		Input:             input,
+		SweepAddress:      addr,
+		SignedTransaction: signedTransaction(tx),
 	}, nil
 }
 
@@ -1552,19 +1555,16 @@ func (s *Store) buildSignedPlan(name string, changeIndex int, inputs []SelectedI
 		}
 		tx.Auth.Entries[i] = authEntry
 	}
-	txid := consensus.TxID(&tx)
 	return SendPlan{
-		WalletName:     name,
-		ToAddress:      toAddress,
-		Amount:         amount,
-		Fee:            fee,
-		Change:         change,
-		InputTotal:     inputTotal,
-		Inputs:         inputs,
-		ChangeAddress:  changeAddr,
-		Transaction:    tx,
-		TransactionID:  txid,
-		TransactionHex: hex.EncodeToString(tx.Encode()),
+		WalletName:        name,
+		ToAddress:         toAddress,
+		Amount:            amount,
+		Fee:               fee,
+		Change:            change,
+		InputTotal:        inputTotal,
+		Inputs:            inputs,
+		ChangeAddress:     changeAddr,
+		SignedTransaction: signedTransaction(tx),
 	}, nil
 }
 

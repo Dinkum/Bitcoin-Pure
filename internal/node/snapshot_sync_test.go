@@ -2,9 +2,11 @@ package node
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"bitcoin-pure/internal/consensus"
+	"bitcoin-pure/internal/crypto"
 	"bitcoin-pure/internal/storage"
 	"bitcoin-pure/internal/types"
 	"bitcoin-pure/internal/utxochecksum"
@@ -69,6 +71,27 @@ func TestImportUTXOSnapshotFastSyncStoresChainState(t *testing.T) {
 		t.Fatalf("loadSnapshotTestBlocks: %v", err)
 	}
 	dbPath := t.TempDir()
+	// Stop after staging a partial history, before publishing a tip.
+	material, undos, err := validateSnapshotHistory(types.Regtest, &genesis, blocks, loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staging, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := staging.PutValidatedBlockWithoutWalletIndex(&genesis, &material.Entries[0], nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := staging.PutValidatedBlockWithoutWalletIndex(&blocks[0], &material.Entries[1], undos[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureSnapshotImportTargetEmpty(staging); err != nil {
+		t.Fatal(err)
+	}
+	if err := staging.Close(); err != nil {
+		t.Fatal(err)
+	}
 	summary, err := ImportUTXOSnapshotFastSync(dbPath, loaded, &genesis, blocks, nil)
 	if err != nil {
 		t.Fatalf("ImportUTXOSnapshotFastSync: %v", err)
@@ -81,6 +104,13 @@ func TestImportUTXOSnapshotFastSyncStoresChainState(t *testing.T) {
 		t.Fatalf("storage.Open: %v", err)
 	}
 	defer store.Close()
+	for i := range undos {
+		hash := consensus.HeaderHash(&blocks[i].Header)
+		undo, err := store.GetUndo(&hash)
+		if err != nil || undo == nil || len(undo) != len(undos[i]) {
+			t.Fatalf("height %d undo=%v error=%v", i+1, undo, err)
+		}
+	}
 	stored, err := store.LoadChainState()
 	if err != nil {
 		t.Fatalf("LoadChainState: %v", err)
@@ -277,5 +307,50 @@ func TestOpenPersistentChainStateRejectsLegacyPendingFastSync(t *testing.T) {
 	if err == nil {
 		state.Close()
 		t.Fatal("legacy pending fast-sync state was activated")
+	}
+}
+
+func TestSnapshotAndDashboardPreservePQLocks(t *testing.T) {
+	s := regressionService(t)
+	matureGenesisForNodeTest(t, s)
+	chain := s.chainState.ChainState()
+	h := *chain.TipHeight()
+	header := *chain.TipHeader()
+	lock := consensus.PQLock(make([]byte, crypto.MLDSA65VerificationKeySize))
+	prev := types.OutPoint{TxID: consensus.TxID(&s.genesis.Txs[0])}
+	tx := spendTxForNodeTestToOutputs(t, 7, prev, 50, []types.TxOutput{types.NewPQLockOutput(40, lock)})
+	cb := coinbaseTxForHeight(h+1, []types.TxOutput{types.NewXOnlyOutput(1, nodeSignerPubKey(9))})
+	block := blockWithTxsForNodeTest(t, h, header, chain.UTXOs(), []types.Transaction{cb, tx}, header.Timestamp+600)
+	if _, _, err := s.acceptMinedBlock(block); err != nil {
+		t.Fatal(err)
+	}
+	view, _ := s.chainState.CommittedView()
+	path := filepath.Join(t.TempDir(), "typed.json")
+	if err := ExportUTXOSnapshotFile(path, view, s.chainState.Store().ForEachUTXO, types.Regtest, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadUTXOSnapshotFixture(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coin := loaded.UTXOs[types.OutPoint{TxID: consensus.TxID(&tx)}]
+	if coin.Type != types.OutputPQLock32 || coin.Payload32 != lock || coin.CreatedHeight != view.Height || coin.Coinbase {
+		t.Fatalf("typed coin changed during export %+v", coin)
+	}
+	if view.UTXORoot != loaded.ComputedUTXORoot || view.UTXOChecksum != loaded.ComputedChecksum {
+		t.Fatal("snapshot root or checksum changed during export")
+	}
+	page, err := s.dashboardBlockPage(view.Height, view.TipHash, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := renderTxOutputs(page.PreviewTxs[1]); !strings.Contains(text, "ML-DSA-65 lock  "+shortHexBytes(lock, 18)) {
+		t.Fatalf("missing lock in %q", text)
+	}
+	for _, kind := range []*uint64{nil, new(uint64(99))} {
+		loaded.Fixture.UTXOs[0].Type = kind
+		if _, err := decodeSnapshotUTXOs(loaded.Fixture.UTXOs); err == nil {
+			t.Fatal("accepted missing or unknown coin type")
+		}
 	}
 }

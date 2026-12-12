@@ -35,10 +35,17 @@ func (s *Service) invalidateBlockTemplate(reason string) {
 }
 
 func (s *Service) mineOneBlock() ([32]byte, error) {
-	return s.minerManager().mineOneBlock()
+	m := s.minerManager()
+	m.manualMu.Lock()
+	defer m.manualMu.Unlock()
+	slots := uint64(1)
+	if s.cfg.MinerEnabled {
+		slots += uint64(s.cfg.MinerWorkers)
+	}
+	return m.mineOneBlock(miningRange(0, slots))
 }
 
-func (s *Service) mineBlockTemplate(block types.Block, selectionAcc *utreexo.Accumulator, generation uint64) (types.Block, bool, error) {
+func (s *Service) mineBlockTemplate(block types.Block, selectionAcc *utreexo.Accumulator, generation uint64, span nonceRange) (types.Block, bool, error) {
 	tip, ok := s.chainState.tipSnapshot()
 	if !ok {
 		return types.Block{}, false, ErrNoTip
@@ -47,7 +54,7 @@ func (s *Service) mineBlockTemplate(block types.Block, selectionAcc *utreexo.Acc
 		return types.Block{}, false, nil
 	}
 	params := consensus.ParamsForProfile(s.cfg.Profile)
-	return s.mineBlockSearchSpace(block, params, selectionAcc, func(uint64) bool {
+	return s.mineBlockSearchSpace(block, params, selectionAcc, span, func(uint64) bool {
 		return s.currentTemplateGeneration() == generation
 	})
 }
@@ -278,7 +285,7 @@ func (s *Service) buildFundingBlock(keyHashes [][32]byte) (types.Block, []Fundin
 		NBits:          nbits,
 	}
 	block := types.Block{Header: header, Txs: []types.Transaction{coinbase}}
-	minedBlock, ok, err := s.mineBlockSearchSpace(block, params, ctx.utxoAcc, nil)
+	minedBlock, ok, err := s.mineBlockSearchSpace(block, params, ctx.utxoAcc, miningRange(0, 1), nil)
 	if err != nil {
 		return types.Block{}, nil, err
 	}
@@ -304,10 +311,10 @@ func coinbaseTxForHeight(height uint64, outputs []types.TxOutput) types.Transact
 	}
 }
 
-func (s *Service) mineBlockSearchSpace(block types.Block, params consensus.ChainParams, selectionAcc *utreexo.Accumulator, shouldContinue func(uint64) bool) (types.Block, bool, error) {
+func (s *Service) mineBlockSearchSpace(block types.Block, params consensus.ChainParams, selectionAcc *utreexo.Accumulator, span nonceRange, shouldContinue func(uint64) bool) (types.Block, bool, error) {
 	mineHeader := s.mineHeaderFn
 	if mineHeader == nil {
-		mineHeader = consensus.MineHeaderInterruptible
+		mineHeader = consensus.MineHeaderRange
 	}
 	if len(block.Txs) == 0 || !block.Txs[0].IsCoinbase() {
 		return types.Block{}, false, errors.New("mining requires coinbase-first block")
@@ -345,7 +352,6 @@ func (s *Service) mineBlockSearchSpace(block types.Block, params consensus.Chain
 			}
 			oldTimestamp := block.Header.Timestamp
 			block.Header.Timestamp = refreshTimestamp
-			block.Header.Nonce = 0
 			// ASERT derives this candidate's work from its parent, so rolling
 			// time changes only the header search space and does not change nBits.
 			s.logger.Debug("mining rolled block timestamp",
@@ -354,7 +360,8 @@ func (s *Service) mineBlockSearchSpace(block types.Block, params consensus.Chain
 			)
 			return true
 		}
-		minedHeader, ok, err := mineHeader(block.Header, params, continueMining)
+		block.Header.Nonce = span.first
+		minedHeader, ok, err := mineHeader(block.Header, params, span.last, continueMining)
 		if err == nil && ok {
 			block.Header = minedHeader
 			return block, true, nil
@@ -371,7 +378,7 @@ func (s *Service) mineBlockSearchSpace(block types.Block, params consensus.Chain
 			}
 			return types.Block{}, false, nil
 		}
-		if !continueMining(0) {
+		if !continueMining(span.first) {
 			if clockErr != nil {
 				return types.Block{}, false, clockErr
 			}
@@ -385,7 +392,6 @@ func (s *Service) mineBlockSearchSpace(block types.Block, params consensus.Chain
 			return types.Block{}, false, consensus.ErrInvalidPow
 		}
 		block.Txs[0].Base.CoinbaseExtraNonce = &nextExtraNonce
-		block.Header.Nonce = 0
 		if err := rebuildCoinbaseSearchCommitments(&block, selectionAcc); err != nil {
 			return types.Block{}, false, err
 		}

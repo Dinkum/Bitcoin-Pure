@@ -13,7 +13,7 @@ import (
 	"bitcoin-pure/internal/utxochecksum"
 )
 
-const UTXOSnapshotFixtureVersion = 3
+const UTXOSnapshotFixtureVersion = 4
 
 type UTXOSnapshotFixture struct {
 	Version               uint32                     `json:"version"`
@@ -29,12 +29,13 @@ type UTXOSnapshotFixture struct {
 }
 
 type UTXOSnapshotFixtureEntry struct {
-	TxIDHex       string `json:"txid_hex"`
-	Vout          uint32 `json:"vout"`
-	ValueAtoms    uint64 `json:"value_atoms"`
-	PubKeyHex     string `json:"pubkey_hex"`
-	CreatedHeight uint64 `json:"created_height"`
-	Coinbase      bool   `json:"coinbase"`
+	TxIDHex       string  `json:"txid_hex"`
+	Vout          uint32  `json:"vout"`
+	ValueAtoms    uint64  `json:"value_atoms"`
+	Type          *uint64 `json:"type"`
+	Payload32Hex  string  `json:"payload32_hex"`
+	CreatedHeight uint64  `json:"created_height"`
+	Coinbase      bool    `json:"coinbase"`
 }
 
 type LoadedUTXOSnapshotFixture struct {
@@ -182,7 +183,7 @@ func decodeSnapshotUTXOs(entries []UTXOSnapshotFixtureEntry) (consensus.UtxoSet,
 		if err != nil {
 			return nil, err
 		}
-		pubKey, err := decodeSnapshotHex32(entry.PubKeyHex, fmt.Sprintf("utxos[%d].pubkey_hex", i))
+		payload, err := decodeSnapshotHex32(entry.Payload32Hex, fmt.Sprintf("utxos[%d].payload32_hex", i))
 		if err != nil {
 			return nil, err
 		}
@@ -192,7 +193,19 @@ func decodeSnapshotUTXOs(entries []UTXOSnapshotFixtureEntry) (consensus.UtxoSet,
 		}
 		hasPrev = true
 		prev = outPoint
-		utxos[outPoint] = consensus.UtxoEntryFromOutputAtHeight(types.NewXOnlyOutput(entry.ValueAtoms, pubKey), entry.CreatedHeight, entry.Coinbase)
+		if entry.Type == nil {
+			return nil, fmt.Errorf("utxos[%d].type is required", i)
+		}
+		var output types.TxOutput
+		switch *entry.Type {
+		case types.OutputXOnlyP2PK:
+			output = types.NewXOnlyOutput(entry.ValueAtoms, payload)
+		case types.OutputPQLock32:
+			output = types.NewPQLockOutput(entry.ValueAtoms, payload)
+		default:
+			return nil, fmt.Errorf("utxos[%d].type %d is unsupported", i, *entry.Type)
+		}
+		utxos[outPoint] = consensus.UtxoEntryFromOutputAtHeight(output, entry.CreatedHeight, entry.Coinbase)
 	}
 	return utxos, nil
 }

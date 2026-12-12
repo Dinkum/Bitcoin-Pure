@@ -40,68 +40,58 @@ func pendingThinRetainedBytes(state *pendingThinBlock) uint64 {
 }
 
 func buildXThinBlockMessage(block types.Block) p2p.Message {
-	if len(block.Txs) == 0 {
-		return p2p.BlockMessage{Block: block}
-	}
-	nonce := randomNonce()
-	shortIDs := make([]uint64, 0, len(block.Txs)-1)
-	seen := make(map[uint64]struct{}, len(block.Txs))
-	for _, tx := range block.Txs[1:] {
-		shortID := thinBlockShortID(nonce, consensus.TxID(&tx))
-		if _, ok := seen[shortID]; ok {
-			return p2p.BlockMessage{Block: block}
-		}
-		seen[shortID] = struct{}{}
-		shortIDs = append(shortIDs, shortID)
-	}
-	return p2p.XThinBlockMessage{
-		Header:   block.Header,
-		Nonce:    nonce,
-		Coinbase: block.Txs[0],
-		ShortIDs: shortIDs,
-	}
+	return buildShortIDBlock(block, nil, blockRelayPlanGrapheneExtended)
 }
 
 func buildCompactBlockMessage(block types.Block) p2p.Message {
+	return buildShortIDBlock(block, nil, blockRelayPlanCompactFallback)
+}
+
+func nonCoinbaseTxIDs(block types.Block) [][32]byte {
+	ids := make([][32]byte, max(0, len(block.Txs)-1))
+	for i := range ids {
+		ids[i] = consensus.TxID(&block.Txs[i+1])
+	}
+	return ids
+}
+
+func buildShortIDBlock(block types.Block, ids [][32]byte, plan blockRelayPlan) p2p.Message {
 	if len(block.Txs) == 0 {
 		return p2p.BlockMessage{Block: block}
 	}
 	nonce := randomNonce()
-	prefilled := []p2p.PrefilledTx{{Index: 0, Tx: block.Txs[0]}}
-	shortIDs := make([]uint64, 0, len(block.Txs)-1)
-	seen := make(map[uint64]struct{}, len(block.Txs))
-	for _, tx := range block.Txs[1:] {
-		shortID := thinBlockShortID(nonce, consensus.TxID(&tx))
+	shortIDs := make([]uint64, len(block.Txs)-1)
+	seen := make(map[uint64]struct{}, len(shortIDs))
+	for i := range shortIDs {
+		var id [32]byte
+		if ids == nil {
+			id = consensus.TxID(&block.Txs[i+1])
+		} else {
+			id = ids[i]
+		}
+		shortID := thinBlockShortID(nonce, id)
 		if _, ok := seen[shortID]; ok {
 			return p2p.BlockMessage{Block: block}
 		}
 		seen[shortID] = struct{}{}
-		shortIDs = append(shortIDs, shortID)
+		shortIDs[i] = shortID
 	}
-	return p2p.CompactBlockMessage{
-		Header:    block.Header,
-		Nonce:     nonce,
-		Prefilled: prefilled,
-		ShortIDs:  shortIDs,
+	if plan == blockRelayPlanGrapheneExtended {
+		return p2p.XThinBlockMessage{Header: block.Header, Nonce: nonce, Coinbase: block.Txs[0], ShortIDs: shortIDs}
 	}
+	return p2p.CompactBlockMessage{Header: block.Header, Nonce: nonce, Prefilled: []p2p.PrefilledTx{{Index: 0, Tx: block.Txs[0]}}, ShortIDs: shortIDs}
 }
 
-func (p *peerConn) estimateBlockOverlap(block types.Block) blockOverlapEstimate {
-	estimate := blockOverlapEstimate{}
-	if len(block.Txs) <= 1 {
-		return estimate
-	}
+func (p *peerConn) estimateBlockOverlap(ids [][32]byte) blockOverlapEstimate {
+	estimate := blockOverlapEstimate{TotalTxs: len(ids)}
 	p.txMu.Lock()
-	defer p.txMu.Unlock()
-	estimate.TotalTxs = len(block.Txs) - 1
-	for _, tx := range block.Txs[1:] {
-		txid := consensus.TxID(&tx)
-		if _, ok := p.knownTx[txid]; ok {
+	for _, id := range ids {
+		if _, ok := p.knownTx[id]; ok {
 			estimate.KnownTxs++
-			continue
 		}
-		estimate.MissingTxs++
 	}
+	p.txMu.Unlock()
+	estimate.MissingTxs = estimate.TotalTxs - estimate.KnownTxs
 	if estimate.TotalTxs > 0 {
 		estimate.HitRate = float64(estimate.KnownTxs) / float64(estimate.TotalTxs)
 	}
@@ -118,15 +108,20 @@ func shouldPreferGrapheneExtended(estimate blockOverlapEstimate) bool {
 	return estimate.HitRate < 0.65
 }
 
-func selectBlockRelayPlan(peer *peerConn, block types.Block) blockRelayPlan {
+// Only Graphene peers need an overlap estimate. Reuse those IDs when
+// encoding the response so the peer lock never covers transaction hashing.
+func selectBlockRelayPlan(peer *peerConn, block types.Block) (blockRelayPlan, [][32]byte) {
 	if peer == nil || !peer.supportsCompactBlockRelay() {
-		return blockRelayPlanFull
+		return blockRelayPlanFull, nil
 	}
-	estimate := peer.estimateBlockOverlap(block)
-	if peer.supportsGrapheneExtended() && shouldPreferGrapheneExtended(estimate) {
-		return blockRelayPlanGrapheneExtended
+	if !peer.supportsGrapheneExtended() {
+		return blockRelayPlanCompactFallback, nil
 	}
-	return blockRelayPlanCompactFallback
+	ids := nonCoinbaseTxIDs(block)
+	if shouldPreferGrapheneExtended(peer.estimateBlockOverlap(ids)) {
+		return blockRelayPlanGrapheneExtended, ids
+	}
+	return blockRelayPlanCompactFallback, ids
 }
 
 func reconstructXThinBlock(msg p2p.XThinBlockMessage, matches map[uint64][]types.Transaction) (*pendingThinBlock, []uint32) {
@@ -659,7 +654,7 @@ func (s *Service) runErlayReconcileRound() {
 	if len(peers) == 0 {
 		return
 	}
-	snapshot := s.pool.SnapshotShared()
+	snapshot := s.pool.SortedTxIDs()
 	if len(snapshot) == 0 {
 		return
 	}

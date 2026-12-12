@@ -7,7 +7,7 @@ import (
 	"bitcoin-pure/internal/storage"
 	"bitcoin-pure/internal/types"
 	"bitcoin-pure/internal/utreexo"
-	"bytes"
+
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -15,6 +15,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -85,21 +87,18 @@ func (s *Service) walletUTXOsByWatchItems(items []compactfilter.WatchItem) ([]Pu
 		return nil, nil
 	}
 	watchItems := storageWatchItems(items)
-	s.stateMu.RLock()
-	indexed, err := s.chainState.Store().WalletUTXOsByWatchItems(watchItems)
-	view, ok := s.chainState.tipSnapshot()
-	s.stateMu.RUnlock()
+	indexed, height, err := s.chainState.Store().WalletUTXOsByWatchItems(watchItems)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, ErrNoTip
 	}
 	params := consensus.ParamsForProfile(s.cfg.Profile)
 	out := make([]PubKeyUTXO, 0, len(indexed))
 	for _, indexedUTXO := range indexed {
 		item := compactFilterItemForUTXO(indexedUTXO.Entry)
-		confirmations := view.Height - indexedUTXO.Height + 1
+		if indexedUTXO.Height > height {
+			return nil, fmt.Errorf("wallet output height %d exceeds chain height %d", indexedUTXO.Height, height)
+		}
+		confirmations := height - indexedUTXO.Height + 1
 		out = append(out, PubKeyUTXO{
 			OutPoint:      indexedUTXO.OutPoint,
 			Value:         indexedUTXO.Entry.ValueAtoms,
@@ -112,28 +111,6 @@ func (s *Service) walletUTXOsByWatchItems(items []compactfilter.WatchItem) ([]Pu
 			Mature:        !indexedUTXO.Coinbase || confirmations >= params.CoinbaseMaturity,
 		})
 	}
-	slices.SortFunc(out, func(a, b PubKeyUTXO) int {
-		switch {
-		case a.Type < b.Type:
-			return -1
-		case a.Type > b.Type:
-			return 1
-		}
-		if cmp := bytes.Compare(a.Payload32[:], b.Payload32[:]); cmp != 0 {
-			return cmp
-		}
-		if cmp := bytes.Compare(a.OutPoint.TxID[:], b.OutPoint.TxID[:]); cmp != 0 {
-			return cmp
-		}
-		switch {
-		case a.OutPoint.Vout < b.OutPoint.Vout:
-			return -1
-		case a.OutPoint.Vout > b.OutPoint.Vout:
-			return 1
-		default:
-			return 0
-		}
-	})
 	return out, nil
 }
 
@@ -146,52 +123,60 @@ func (s *Service) UTXOsByPubKeys(pubKeys [][32]byte) []PubKeyUTXO {
 }
 
 func (s *Service) EstimateFeeRate(targetBlocks int) uint64 {
-	if targetBlocks <= 0 {
-		targetBlocks = 1
-	}
-	minRelay := s.cfg.MinRelayFeePerByte
-	if minRelay == 0 {
-		minRelay = 1
-	}
-	// The shared snapshot is immutable; only the separate rates slice is sorted.
-	entries := s.pool.SnapshotShared()
-	if len(entries) == 0 {
-		return minRelay
-	}
-	rates := make([]uint64, 0, len(entries))
-	for _, entry := range entries {
-		if entry.Size <= 0 {
-			continue
+	floor := max(uint64(1), s.cfg.MinRelayFeePerByte)
+	params := consensus.ParamsForProfile(s.cfg.Profile)
+	state := consensus.NewBlockSizeState(params)
+	var tip sharedCommittedChainView
+	if s.chainState != nil {
+		if view, ok := s.chainState.sharedCommittedView(); ok {
+			tip = view
+			state = view.BlockSizeState
 		}
-		rate := entry.Fee / uint64(entry.Size)
-		if entry.Fee%uint64(entry.Size) != 0 {
-			rate++
+	}
+	budget := templateTxBudget(state, params)
+	demand := s.pool.FeeDemand(budget)
+	if len(demand) == 0 {
+		return floor
+	}
+
+	// The next template is available now. For later blocks, reserve the
+	// average space consumed by recent arrivals, using only index records.
+	const history = 6
+	var used, samples uint64
+	hash := tip.TipHash
+	for targetBlocks > 1 && samples < min(uint64(history), tip.Height) {
+		entry, err := s.chainState.Store().GetBlockIndex(&hash)
+		if err != nil || entry == nil {
+			break
 		}
-		if rate < minRelay {
-			rate = minRelay
+		used += min(entry.BlockSizeState.BlockSize, uint64(budget))
+		samples++
+		hash = entry.ParentHash
+	}
+	return estimateFeeRate(demand, floor, uint64(budget), used/max(1, samples), targetBlocks)
+}
+
+func estimateFeeRate(demand map[uint64]int, floor, capacity, averageUsed uint64, targetBlocks int) uint64 {
+	extra := uint64(max(1, targetBlocks) - 1)
+	spare := capacity - min(averageUsed, capacity)
+	if spare > 0 && extra > (math.MaxUint64-capacity)/spare {
+		return floor
+	}
+	available := capacity + extra*spare
+	rates := slices.Sorted(maps.Keys(demand))
+	for i := len(rates) - 1; i >= 0; i-- {
+		rate := rates[i]
+		size := uint64(demand[rate])
+		if size >= available {
+			// Beat the marginal transaction even if its rate is an exact integer.
+			if rate == math.MaxUint64 {
+				return rate
+			}
+			return max(floor, rate+1)
 		}
-		rates = append(rates, rate)
+		available -= size
 	}
-	if len(rates) == 0 {
-		return minRelay
-	}
-	slices.Sort(rates)
-	percentile := 75
-	switch {
-	case targetBlocks <= 1:
-		percentile = 75
-	case targetBlocks == 2:
-		percentile = 60
-	case targetBlocks == 3:
-		percentile = 50
-	default:
-		percentile = 35
-	}
-	index := (len(rates) - 1) * percentile / 100
-	if rates[index] < minRelay {
-		return minRelay
-	}
-	return rates[index]
+	return floor
 }
 
 func (s *Service) WalletActivityByWatchItems(items []compactfilter.WatchItem, limit int) ([]WalletActivity, error) {
@@ -367,61 +352,33 @@ func (s *Service) submitFreshDecodedTxsFrom(txs []types.Transaction, source *pee
 			admissions[0] = admission
 			accepted = append(accepted, admission.Accepted...)
 		}
-		orphanCount := s.pool.OrphanCount()
-		mempoolSize := s.pool.Count()
-		s.noteAcceptedAdmissions(admissions)
-		if len(accepted) > 0 {
-			s.invalidateBlockTemplate("tx_admission")
-		}
-		s.avalancheManager().noteAcceptedAdmissions(admissions)
-		s.avalancheManager().noteRejectedConflicts(txs, errs)
-		s.noteLocalOriginAcceptedTxs(txs, admissions, errs, source)
-		s.relayAcceptedTxs(s.peerSnapshotExcluding(source), accepted, source)
-		if mempoolAdmissionsChanged(admissions) {
-			s.scheduleMempoolPersistence()
-		}
-		return admissions, errs, orphanCount, mempoolSize
-	}
-	if batchHasInternalDependencies(txs) {
+	} else if batchHasInternalDependencies(txs) {
 		admissions, errs, accepted = s.submitDependentDecodedTxs(txs, rules)
-		orphanCount := s.pool.OrphanCount()
-		mempoolSize := s.pool.Count()
-		s.noteAcceptedAdmissions(admissions)
-		if len(accepted) > 0 {
-			s.invalidateBlockTemplate("tx_admission")
+	} else {
+		tipHash, spendHeight, chainUtxos := s.chainUtxoSnapshotWithTip()
+		view := s.pool.AcquireSharedAdmissionView()
+		prepared, prepareErrs := s.prepareAdmissionsParallel(txs, view, chainUtxos, tipHash, spendHeight, rules)
+		view.Release()
+		for i := range txs {
+			if prepareErrs[i] != nil {
+				errs[i] = prepareErrs[i]
+				continue
+			}
+			if s.chainTipHash() != tipHash {
+				retryAdmissions, retryErrs, retryAccepted := s.retryDecodedTxSuffix(txs[i:], rules)
+				copy(admissions[i:], retryAdmissions)
+				copy(errs[i:], retryErrs)
+				accepted = append(accepted, retryAccepted...)
+				break
+			}
+			admission, err := s.pool.CommitPreparedWithLookupAndParamsAtHeight(prepared[i], chainUtxos, tipHash, params, spendHeight, rules)
+			if err != nil {
+				errs[i] = err
+				continue
+			}
+			admissions[i] = admission
+			accepted = append(accepted, admission.Accepted...)
 		}
-		s.avalancheManager().noteAcceptedAdmissions(admissions)
-		s.avalancheManager().noteRejectedConflicts(txs, errs)
-		s.noteLocalOriginAcceptedTxs(txs, admissions, errs, source)
-		s.relayAcceptedTxs(s.peerSnapshotExcluding(source), accepted, source)
-		if mempoolAdmissionsChanged(admissions) {
-			s.scheduleMempoolPersistence()
-		}
-		return admissions, errs, orphanCount, mempoolSize
-	}
-	tipHash, spendHeight, chainUtxos := s.chainUtxoSnapshotWithTip()
-	view := s.pool.AcquireSharedAdmissionView()
-	prepared, prepareErrs := s.prepareAdmissionsParallel(txs, view, chainUtxos, tipHash, spendHeight, rules)
-	view.Release()
-	for i := range txs {
-		if prepareErrs[i] != nil {
-			errs[i] = prepareErrs[i]
-			continue
-		}
-		if s.chainTipHash() != tipHash {
-			retryAdmissions, retryErrs, retryAccepted := s.retryDecodedTxSuffix(txs[i:], rules)
-			copy(admissions[i:], retryAdmissions)
-			copy(errs[i:], retryErrs)
-			accepted = append(accepted, retryAccepted...)
-			break
-		}
-		admission, err := s.pool.CommitPreparedWithLookupAndParamsAtHeight(prepared[i], chainUtxos, tipHash, params, spendHeight, rules)
-		if err != nil {
-			errs[i] = err
-			continue
-		}
-		admissions[i] = admission
-		accepted = append(accepted, admission.Accepted...)
 	}
 	orphanCount := s.pool.OrphanCount()
 	mempoolSize := s.pool.Count()

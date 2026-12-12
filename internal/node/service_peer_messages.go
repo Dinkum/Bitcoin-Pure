@@ -3,7 +3,7 @@ package node
 import (
 	"bitcoin-pure/internal/consensus"
 	"bitcoin-pure/internal/crypto"
-	"bitcoin-pure/internal/mempool"
+
 	"bitcoin-pure/internal/p2p"
 	"bitcoin-pure/internal/types"
 	"errors"
@@ -499,7 +499,7 @@ func (p *peerConn) clearGrapheneRecoveryPending(hash [32]byte) bool {
 	return ok
 }
 
-func (p *peerConn) planErlayReconcileRound(entries []mempool.SnapshotEntry, limit int) [][32]byte {
+func (p *peerConn) planErlayReconcileRound(entries [][32]byte, limit int) [][32]byte {
 	if len(entries) == 0 || limit <= 0 {
 		return nil
 	}
@@ -520,7 +520,7 @@ func (p *peerConn) planErlayReconcileRound(entries []mempool.SnapshotEntry, limi
 	index := start
 	scanned := 0
 	for scanned < len(entries) && len(txids) < limit {
-		txid := entries[index].TxID
+		txid := entries[index]
 		if _, ok := p.knownTx[txid]; !ok {
 			txids = append(txids, txid)
 		}
@@ -1012,13 +1012,11 @@ func (s *Service) preferredBlockRelayMessage(peer *peerConn, hash [32]byte) (p2p
 }
 
 func (s *Service) preferredBlockRelayMessageForBlock(peer *peerConn, block types.Block) p2p.Message {
-	plan := selectBlockRelayPlan(peer, block)
+	plan, ids := selectBlockRelayPlan(peer, block)
 	s.noteBlockRelayPlan(plan)
 	switch plan {
-	case blockRelayPlanGrapheneExtended:
-		return buildXThinBlockMessage(block)
-	case blockRelayPlanCompactFallback:
-		return buildCompactBlockMessage(block)
+	case blockRelayPlanGrapheneExtended, blockRelayPlanCompactFallback:
+		return buildShortIDBlock(block, ids, plan)
 	default:
 		if peer != nil && peer.supportsChunkedBlockRelay() {
 			return p2p.ChunkedBlockTransferMessage{Block: block}

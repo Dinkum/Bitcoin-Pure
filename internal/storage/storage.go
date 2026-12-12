@@ -1372,40 +1372,10 @@ func (s *ChainStore) PutValidatedBlockWithHeaderUpdate(block *types.Block, entry
 }
 
 func (s *ChainStore) PutValidatedBlockWithoutWalletIndex(block *types.Block, entry *BlockIndexEntry, undo []BlockUndoEntry) error {
-	s.mutationMu.Lock()
-	defer s.mutationMu.Unlock()
-
 	if block == nil || entry == nil {
 		return errors.New("block and index entry are required")
 	}
-	batch := s.db.NewBatch()
-	defer batch.Close()
-	if err := putBlockBatch(batch, block, *entry); err != nil {
-		return err
-	}
-	hash := consensus.HeaderHash(&block.Header)
-	if err := batch.Set(blockUndoKey(hash), encodeBlockUndo(undo), nil); err != nil {
-		return err
-	}
-	return batch.Commit(consensusCriticalWriteOptions)
-}
-
-func (s *ChainStore) PutValidatedBlocksWithoutWalletIndex(blocks []types.Block, entries []BlockIndexEntry) error {
-	s.mutationMu.Lock()
-	defer s.mutationMu.Unlock()
-
-	if len(blocks) != len(entries) {
-		return fmt.Errorf("block batch length mismatch: blocks=%d entries=%d", len(blocks), len(entries))
-	}
-	batch := s.db.NewBatch()
-	defer batch.Close()
-	for i := range blocks {
-		if err := putBlockBatch(batch, &blocks[i], entries[i]); err != nil {
-			return err
-		}
-
-	}
-	return batch.Commit(consensusCriticalWriteOptions)
+	return s.PutValidatedBlock(block, entry, undo)
 }
 
 func (s *ChainStore) PutValidatedBlockUndo(entry *BlockIndexEntry, undo []BlockUndoEntry) error {

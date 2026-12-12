@@ -179,13 +179,15 @@ func ImportUTXOSnapshotFastSync(dbPath string, loaded *LoadedUTXOSnapshotFixture
 	if err := ensureSnapshotImportTargetEmpty(store); err != nil {
 		return SnapshotImportSummary{}, err
 	}
-	importBlocks := make([]types.Block, 0, len(material.Entries))
-	importBlocks = append(importBlocks, *genesis)
-	if material.Height > 0 {
-		importBlocks = append(importBlocks, blocks[:material.Height]...)
-	}
-	if err := store.PutValidatedBlocksWithoutWalletIndex(importBlocks, material.Entries); err != nil {
+	// Stage each body and its undo together. Until the tip is published
+	// below, an interrupted import can safely repeat these hash-keyed writes.
+	if err := store.PutValidatedBlockWithoutWalletIndex(genesis, &material.Entries[0], nil); err != nil {
 		return SnapshotImportSummary{}, err
+	}
+	for i, undo := range undos {
+		if err := store.PutValidatedBlockWithoutWalletIndex(&blocks[i], &material.Entries[i+1], undo); err != nil {
+			return SnapshotImportSummary{}, err
+		}
 	}
 	if err := store.WriteFullStateWithHeaderMetadata(&storage.StoredChainState{
 		Profile:        profile,
@@ -196,12 +198,6 @@ func ImportUTXOSnapshotFastSync(dbPath string, loaded *LoadedUTXOSnapshotFixture
 		UTXOs:          loaded.UTXOs,
 	}, &material.HeaderState, material.Entries); err != nil {
 		return SnapshotImportSummary{}, err
-	}
-	for height := uint64(1); height <= material.Height; height++ {
-		entry := material.Entries[height]
-		if err := store.PutValidatedBlockUndo(&entry, undos[height-1]); err != nil {
-			return SnapshotImportSummary{}, err
-		}
 	}
 	if _, err := store.RebuildWalletIndexesAtCurrentTip(); err != nil {
 		return SnapshotImportSummary{}, err
@@ -452,7 +448,7 @@ func encodeSnapshotFixtureEntriesFromIterator(utxoCount int, iterate func(func(t
 	}
 	entries := make([]keyedEntry, 0, utxoCount)
 	if err := iterate(func(outPoint types.OutPoint, entry consensus.UtxoEntry) error {
-		entries = append(entries, keyedEntry{outPoint: outPoint, entry: entry})
+		entries = append(entries, keyedEntry{outPoint: outPoint, entry: consensus.NormalizeUtxoEntry(entry)})
 		return nil
 	}); err != nil {
 		return nil, err
@@ -466,7 +462,8 @@ func encodeSnapshotFixtureEntriesFromIterator(utxoCount int, iterate func(func(t
 			TxIDHex:       hex.EncodeToString(item.outPoint.TxID[:]),
 			Vout:          item.outPoint.Vout,
 			ValueAtoms:    item.entry.ValueAtoms,
-			PubKeyHex:     hex.EncodeToString(item.entry.PubKey[:]),
+			Type:          new(item.entry.Type),
+			Payload32Hex:  hex.EncodeToString(item.entry.Payload32[:]),
 			CreatedHeight: item.entry.CreatedHeight,
 			Coinbase:      item.entry.Coinbase,
 		})

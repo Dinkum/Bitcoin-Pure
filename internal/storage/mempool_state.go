@@ -6,18 +6,20 @@ import (
 	"log/slog"
 
 	"bitcoin-pure/internal/consensus"
+	"bitcoin-pure/internal/mempool"
 	"bitcoin-pure/internal/types"
 	"github.com/cockroachdb/pebble"
 )
 
 // StoredMempoolState keeps restart-only tx relay state out of consensus tables.
 // The encoded transactions are replayed through normal mempool policy when the
-// persisted tip no longer matches the committed chain tip.
+// tip or the local admission policy has changed.
 type StoredMempoolState struct {
 	Version   uint32               `json:"version"`
 	Profile   types.ChainProfile   `json:"profile"`
 	TipHeight uint64               `json:"tip_height"`
 	TipHash   [32]byte             `json:"tip_hash"`
+	Policy    mempool.PoolConfig   `json:"policy"`
 	Entries   []StoredMempoolEntry `json:"entries,omitempty"`
 	Orphans   []StoredMempoolEntry `json:"orphans,omitempty"`
 }
@@ -30,6 +32,7 @@ type StoredMempoolStateMeta struct {
 	Profile   types.ChainProfile `json:"profile"`
 	TipHeight uint64             `json:"tip_height"`
 	TipHash   [32]byte           `json:"tip_hash"`
+	Policy    mempool.PoolConfig `json:"policy"`
 }
 
 type StoredMempoolEntry struct {
@@ -92,6 +95,7 @@ func (s *ChainStore) LoadMempoolState() (*StoredMempoolState, error) {
 		Profile:   meta.Profile,
 		TipHeight: meta.TipHeight,
 		TipHash:   meta.TipHash,
+		Policy:    meta.Policy,
 		Entries:   entries,
 		Orphans:   orphans,
 	}, nil
@@ -112,6 +116,7 @@ func (s *ChainStore) WriteMempoolState(state *StoredMempoolState) error {
 			Profile:   state.Profile,
 			TipHeight: state.TipHeight,
 			TipHash:   state.TipHash,
+			Policy:    state.Policy,
 		},
 		EntryUpserts:  make([]StoredMempoolDeltaEntry, 0, len(state.Entries)),
 		OrphanUpserts: make([]StoredMempoolDeltaEntry, 0, len(state.Orphans)),

@@ -198,7 +198,8 @@ func (p *Pool) RestorePersistedState(entries []PersistedEntry, orphans []Persist
 		return errors.New("mempool restore requires an empty pool")
 	}
 	p.sequence = 0
-	p.epoch = 0
+	p.epoch++
+	p.sortedIDs = nil
 	p.selection = nil
 	p.snapshot = nil
 	p.topByFee = nil

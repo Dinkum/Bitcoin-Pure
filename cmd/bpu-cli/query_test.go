@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -219,5 +220,61 @@ func TestWalletActivityMergesAcrossWatchItemBatches(t *testing.T) {
 	}
 	if requests != 2 || len(rows) != 2 || rows[0].Net != 4 || rows[0].Fee != 2 || rows[1].TxID != "02" {
 		t.Fatalf("got %d requests and rows %+v", requests, rows)
+	}
+}
+
+func TestWalletSubmissionReservations(t *testing.T) {
+	id := [32]byte{1}
+	parent := [32]byte{2}
+	for _, tc := range []struct {
+		name, reply, wantError string
+		pending                bool
+	}{
+		{"accepted", fmt.Sprintf(`{"result":{"txid":"%x"}}`, id), "", true},
+		{"refused", `{"error":"rejected"}`, "rejected", false},
+		{"lost response", "", "disconnected", true},
+		{"mismatch", fmt.Sprintf(`{"result":{"txid":"%x"}}`, parent), "mismatch", false},
+		{"orphan", fmt.Sprintf(`{"result":{"txid":"%x","orphaned":true}}`, id), "orphan", false},
+	} {
+		for _, cpfp := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cpfp=%t", tc.name, cpfp), func(t *testing.T) {
+				store, err := wallet.Open(wallet.StorePath(t.TempDir()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, addr, err := store.CreateWallet("main")
+				if err != nil {
+					t.Fatal(err)
+				}
+				client := newRPCClient("http://wallet.invalid", "", time.Second)
+				client.http.Transport = statusTestTransport(func(r *http.Request) (*http.Response, error) {
+					w, err := store.Wallet("main")
+					if err != nil || len(w.Pending) != 1 || len(w.Pending[0].Spent) != 1 {
+						t.Fatal("input was not reserved before broadcast")
+					}
+					if tc.reply == "" {
+						return nil, errors.New("disconnected")
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tc.reply))}, nil
+				})
+				signed := wallet.SignedTransaction{TransactionID: id, TransactionHex: "01"}
+				inputs := []wallet.SelectedInput{{Address: addr, Value: 100}}
+				if cpfp {
+					_, err = submitWalletTransaction(store, client, "main", signed, inputs, &addr, &parent)
+				} else {
+					_, err = submitWalletSendPlan(store, client, "main", wallet.SendPlan{SignedTransaction: signed, Inputs: inputs})
+				}
+				if (tc.wantError == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("unexpected error %v", err)
+				}
+				if cpfp && tc.name == "orphan" && !strings.Contains(err.Error(), fmt.Sprintf("%x", parent)) {
+					t.Fatal("missing parent ID")
+				}
+				w, err := store.Wallet("main")
+				if err != nil || (len(w.Pending) == 1) != tc.pending {
+					t.Fatalf("pending %v error %v", w.Pending, err)
+				}
+			})
+		}
 	}
 }

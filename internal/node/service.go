@@ -295,7 +295,7 @@ type Service struct {
 	relaySched          *relayScheduler
 	minerMgr            *minerManager
 	avaMgr              *avalancheManager
-	mineHeaderFn        func(types.BlockHeader, consensus.ChainParams, func(uint64) bool) (types.BlockHeader, bool, error)
+	mineHeaderFn        func(types.BlockHeader, consensus.ChainParams, uint64, func(uint64) bool) (types.BlockHeader, bool, error)
 	miningTimeFn        func() time.Time
 	thinExpectationFn   func(*peerConn, types.BlockHeader) error
 	nodeID              string

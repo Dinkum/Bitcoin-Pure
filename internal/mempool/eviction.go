@@ -41,6 +41,26 @@ func (p *Pool) ensureMempoolCapacityLocked(incomingFee uint64, incomingSize int,
 }
 
 func (p *Pool) planEvictionsLocked(bytesNeeded int, protected map[[32]byte]struct{}) (map[[32]byte]struct{}, int, uint64, bool) {
+	// Most admissions only displace one package. Build a heap only when
+	// overlapping packages must be rescored between removals.
+	var cheapest evictionCandidate
+	for id, entry := range p.entries {
+		if _, keep := protected[id]; keep {
+			continue
+		}
+		candidate := evictionCandidate{Root: id, Fee: entry.DescendantFees, Size: entry.DescendantSize}
+		if cheapest.Size == 0 || evictionCandidateLess(candidate, cheapest) {
+			cheapest = candidate
+		}
+	}
+	if cheapest.Size == 0 {
+		return nil, 0, 0, false
+	}
+	if cheapest.Size >= bytesNeeded {
+		evict := make(map[[32]byte]struct{})
+		p.collectEvictionPackageLocked(cheapest.Root, evict)
+		return evict, cheapest.Size, cheapest.Fee, true
+	}
 	queue := evictionQueue{
 		candidates: make([]evictionCandidate, 0, len(p.entries)),
 		indexes:    make(map[[32]byte]int, len(p.entries)),
@@ -73,6 +93,9 @@ func (p *Pool) planEvictionsLocked(bytesNeeded int, protected map[[32]byte]struc
 			heap.Remove(&queue, queue.indexes[entry.TxID])
 			freedBytes += entry.Size
 			freedFees += entry.Fee
+		}
+		if freedBytes >= bytesNeeded {
+			break
 		}
 		// Any remaining package can lose bytes only through a removed
 		// descendant. Update only those ancestors before choosing again.

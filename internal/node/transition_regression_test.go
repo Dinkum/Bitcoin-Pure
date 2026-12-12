@@ -172,7 +172,7 @@ func TestMiningSearchRestartsAfterClockRollback(t *testing.T) {
 	now := block.Header.Timestamp
 	calls := 0
 	s.miningTimeFn = func() time.Time { return time.Unix(int64(now), 0) }
-	s.mineHeaderFn = func(header types.BlockHeader, _ consensus.ChainParams, keep func(uint64) bool) (types.BlockHeader, bool, error) {
+	s.mineHeaderFn = func(header types.BlockHeader, _ consensus.ChainParams, _ uint64, keep func(uint64) bool) (types.BlockHeader, bool, error) {
 		calls++
 		now -= 9000
 		if keep(0) {
@@ -180,7 +180,7 @@ func TestMiningSearchRestartsAfterClockRollback(t *testing.T) {
 		}
 		return types.BlockHeader{}, false, nil
 	}
-	_, complete, err := s.mineBlockTemplate(block, view.UTXOAcc, s.currentTemplateGeneration())
+	_, complete, err := s.mineBlockTemplate(block, view.UTXOAcc, s.currentTemplateGeneration(), miningRange(0, 1))
 	if err != nil || complete || calls != 1 {
 		t.Fatalf("rollback result complete=%v calls=%d err=%v", complete, calls, err)
 	}

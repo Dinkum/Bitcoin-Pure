@@ -140,7 +140,15 @@ func TestCompactFilterIndexWaitsForImportedUndo(t *testing.T) {
 	parent := consensus.HeaderHash(&genesis.Header)
 	block := txIndexFixtureBlock(1, parent, 2, 1)
 	entries := []BlockIndexEntry{{Height: 0, Header: genesis.Header, Validated: true, BlockSizeState: sampleBlockSizeState()}, {Height: 1, ParentHash: parent, Header: block.Header, Validated: true, BlockSizeState: sampleBlockSizeState()}}
-	if err := s.PutValidatedBlocksWithoutWalletIndex([]types.Block{genesis, block}, entries); err != nil {
+	// Reproduce a legacy import that stored the bodies before the undo.
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	for i, body := range []*types.Block{&genesis, &block} {
+		if err := putBlockBatch(batch, body, entries[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := batch.Commit(consensusCriticalWriteOptions); err != nil {
 		t.Fatal(err)
 	}
 	selectFilterTestBranch(t, s, 0, 0, entries)

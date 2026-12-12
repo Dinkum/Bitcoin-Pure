@@ -2,11 +2,13 @@ package node
 
 import (
 	"bitcoin-pure/internal/consensus"
+	"bitcoin-pure/internal/mempool"
 	"bitcoin-pure/internal/types"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -911,4 +913,58 @@ func TestEstimateFeeRPC(t *testing.T) {
 	if got := out.FeePerByte; got < 2 {
 		t.Fatalf("fee_per_byte = %d, want at least 2", got)
 	}
+}
+
+func TestEstimateFeeRateWeightsBytesAndRecentBlockUse(t *testing.T) {
+	demand := map[uint64]int{15: 200, 9: 800, 6: 200, 3: 1000}
+	for _, tc := range []struct {
+		blocks     int
+		used, want uint64
+	}{
+		{1, 900, 10},
+		{4, 900, 4},
+		{4, 950, 7},
+		{6, 950, 4},
+		{144, 950, 2},
+		{6, 1000, 10},
+		{math.MaxInt, 0, 2},
+	} {
+		if got := estimateFeeRate(demand, 2, 1000, tc.used, tc.blocks); got != tc.want {
+			t.Errorf("%d blocks, %d used got %d want %d", tc.blocks, tc.used, got, tc.want)
+		}
+	}
+}
+
+func TestNextBlockEstimateBeatsMarginalFeeInSelection(t *testing.T) {
+	pool := mempool.NewWithConfig(mempool.PoolConfig{})
+	base := make(consensus.UtxoSet)
+	rules := consensus.DefaultConsensusRules()
+	admit := func(seed byte, rate uint64) ([32]byte, int) {
+		op := types.OutPoint{TxID: [32]byte{seed}}
+		const value = 1000000
+		base[op] = consensus.UtxoEntry{ValueAtoms: value, PubKey: nodeSignerPubKey(seed)}
+		tx := spendTxForNodeTest(t, seed, op, value, 8, 1)
+		fee := rate * uint64(tx.EncodedLen())
+		tx = spendTxForNodeTest(t, seed, op, value, 8, fee)
+		admission, err := pool.AcceptTxWithParams(tx, base, consensus.RegtestParams(), rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return admission.TxID, tx.EncodedLen()
+	}
+	_, size := admit(1, 9)
+	admit(2, 4)
+	capacity := size * 2
+	rate := estimateFeeRate(pool.FeeDemand(capacity), 1, uint64(capacity), 0, 1)
+	if rate != 5 {
+		t.Fatalf("rate=%d want 5", rate)
+	}
+	id, _ := admit(3, rate)
+	selected, _, _ := pool.SelectForBlockOverlayWithLookupLimit(consensus.LookupFromSet(base), consensus.TxValidationContext{Params: consensus.RegtestParams()}, rules, capacity, 0)
+	for _, entry := range selected {
+		if entry.TxID == id {
+			return
+		}
+	}
+	t.Fatal("quoted fee missed the template")
 }

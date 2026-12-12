@@ -49,14 +49,15 @@ func (s *ChainStore) removeLegacyWalletOrigins() error {
 	return s.db.DeleteRange(walletOriginPrefix, walletOriginPrefixEnd, consensusCriticalWriteOptions)
 }
 
-func (s *ChainStore) WalletUTXOsByWatchItems(items []WalletWatchItem) ([]WalletIndexedUTXO, error) {
+func (s *ChainStore) WalletUTXOsByWatchItems(items []WalletWatchItem) ([]WalletIndexedUTXO, uint64, error) {
 	if len(items) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	snap := s.db.NewSnapshot()
 	defer snap.Close()
-	if err := requireWalletIndexReady(snap); err != nil {
-		return nil, err
+	height, err := readyWalletIndexHeight(snap)
+	if err != nil {
+		return nil, 0, err
 	}
 	out := make([]WalletIndexedUTXO, 0)
 	for _, item := range uniqueWalletWatchItems(items) {
@@ -66,30 +67,30 @@ func (s *ChainStore) WalletUTXOsByWatchItems(items []WalletWatchItem) ([]WalletI
 			UpperBound: prefixUpperBound(prefix),
 		})
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for iter.First(); iter.Valid(); iter.Next() {
 			outPoint, err := decodeOutPoint(iter.Key()[len(prefix):])
 			if err != nil {
 				iter.Close()
-				return nil, err
+				return nil, 0, err
 			}
 			record, err := decodeWalletIndexedUTXO(iter.Value())
 			if err != nil {
 				iter.Close()
-				return nil, err
+				return nil, 0, err
 			}
 			record.OutPoint = outPoint
 			out = append(out, record)
 		}
 		if err := iter.Error(); err != nil {
 			iter.Close()
-			return nil, err
+			return nil, 0, err
 		}
 		iter.Close()
 	}
 	slices.SortFunc(out, compareWalletIndexedUTXOs)
-	return out, nil
+	return out, height, nil
 }
 
 func (s *ChainStore) WalletActivityByWatchItems(items []WalletWatchItem, limit int) ([]WalletActivityRecord, error) {
@@ -98,7 +99,7 @@ func (s *ChainStore) WalletActivityByWatchItems(items []WalletWatchItem, limit i
 	}
 	snap := s.db.NewSnapshot()
 	defer snap.Close()
-	if err := requireWalletIndexReady(snap); err != nil {
+	if _, err := readyWalletIndexHeight(snap); err != nil {
 		return nil, err
 	}
 	uniqueItems := uniqueWalletWatchItems(items)
@@ -183,25 +184,25 @@ func walletIndexHeight(reader valueReader) (*uint64, error) {
 	return &height, nil
 }
 
-func requireWalletIndexReady(reader valueReader) error {
+func readyWalletIndexHeight(reader valueReader) (uint64, error) {
 	height, err := walletIndexHeight(reader)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if height == nil {
-		return errors.New("wallet index is not ready")
+		return 0, errors.New("wallet index is not ready")
 	}
 	chainMeta, _, err := loadChainStateMeta(reader)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if chainMeta == nil {
-		return errors.New("chain state is not ready")
+		return 0, errors.New("chain state is not ready")
 	}
 	if *height != chainMeta.Height {
-		return fmt.Errorf("wallet index height %d does not match chain height %d", *height, chainMeta.Height)
+		return 0, fmt.Errorf("wallet index height %d does not match chain height %d", *height, chainMeta.Height)
 	}
-	return nil
+	return *height, nil
 }
 
 func uniqueWalletWatchItems(items []WalletWatchItem) []WalletWatchItem {

@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"math"
+	"math/bits"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,8 @@ import (
 type minerManager struct {
 	svc *Service
 
+	buildMu            sync.Mutex
+	manualMu           sync.Mutex
 	templateMu         sync.Mutex
 	templateGeneration uint64
 	template           *blockTemplateCache
@@ -127,6 +131,9 @@ func (m *minerManager) buildBlockTemplateWithGeneration() (types.Block, *utreexo
 }
 
 func (m *minerManager) buildBlockTemplate() (types.Block, *utreexo.Accumulator, uint64, error) {
+	// Waiters recheck the cache after a build. Invalidation stays independent.
+	m.buildMu.Lock()
+	defer m.buildMu.Unlock()
 	startedAt := time.Now()
 	if m.stopping() {
 		return types.Block{}, nil, 0, ErrServiceStopping
@@ -206,14 +213,29 @@ func (m *minerManager) buildBlockTemplate() (types.Block, *utreexo.Accumulator, 
 	return block, selectionAcc, generation, nil
 }
 
+type nonceRange struct{ first, last uint64 }
+
+// Split all 2^64 nonces, including the remainder, without overflowing uint64.
+// Slot zero belongs to manual mining. Continuous workers use the other slots.
+func miningRange(slot, slots uint64) nonceRange {
+	first, _ := bits.Div64(slot, 0, slots)
+	last := uint64(math.MaxUint64)
+	if slot+1 < slots {
+		next, _ := bits.Div64(slot+1, 0, slots)
+		last = next - 1
+	}
+	return nonceRange{first, last}
+}
+
 func (m *minerManager) minerLoop(workerID int) {
+	span := miningRange(uint64(workerID)+1, uint64(m.svc.cfg.MinerWorkers)+1)
 	for {
 		select {
 		case <-m.svc.stopCh:
 			return
 		default:
 		}
-		hash, err := m.mineOneBlock()
+		hash, err := m.mineOneBlock(span)
 		if err != nil {
 			if errors.Is(err, ErrServiceStopping) {
 				return
@@ -238,7 +260,7 @@ func (m *minerManager) minerLoop(workerID int) {
 	}
 }
 
-func (m *minerManager) mineOneBlock() ([32]byte, error) {
+func (m *minerManager) mineOneBlock(span nonceRange) ([32]byte, error) {
 	for {
 		if m.stopping() {
 			return [32]byte{}, ErrServiceStopping
@@ -250,7 +272,7 @@ func (m *minerManager) mineOneBlock() ([32]byte, error) {
 		if m.stopping() {
 			return [32]byte{}, ErrServiceStopping
 		}
-		block, fresh, err := m.svc.mineBlockTemplate(block, selectionAcc, generation)
+		block, fresh, err := m.svc.mineBlockTemplate(block, selectionAcc, generation, span)
 		if err != nil {
 			return [32]byte{}, err
 		}
@@ -285,16 +307,22 @@ func (m *minerManager) stopping() bool {
 	}
 }
 
+func templateTxBudget(state consensus.BlockSizeState, params consensus.ChainParams) int {
+	limit := int(consensus.NextBlockSizeLimit(state, params))
+	// Reserve space for the header, transaction count and coinbase.
+	if limit > 1024 {
+		return limit - 1024
+	}
+	return limit
+}
+
 func (m *minerManager) buildBlockCandidate(snapshot chainSelectionSnapshot, maxTxs int) (types.Block, []mempool.SnapshotEntry, []types.Transaction, [][32]byte, [][32]byte, uint64, int, consensus.UtxoLookup, *consensus.UtxoOverlay, *utreexo.Accumulator, error) {
 	startedAt := time.Now()
 	if m.stopping() {
 		return types.Block{}, nil, nil, nil, nil, 0, 0, nil, nil, nil, ErrServiceStopping
 	}
 	baseLookup := snapshot.utxoLookup
-	maxTemplateBytes := int(consensus.NextBlockSizeLimit(snapshot.blockSizeState, consensus.ParamsForProfile(m.svc.cfg.Profile)))
-	if maxTemplateBytes > 1024 {
-		maxTemplateBytes -= 1024
-	}
+	maxTemplateBytes := templateTxBudget(snapshot.blockSizeState, consensus.ParamsForProfile(m.svc.cfg.Profile))
 	selectStartedAt := time.Now()
 	selectedEntries, totalFees, selectionView := m.svc.pool.SelectForBlockOverlayWithLookupLimit(baseLookup, consensus.TxValidationContext{
 		Params:      consensus.ParamsForProfile(m.svc.cfg.Profile),
@@ -435,23 +463,19 @@ func (m *minerManager) extendBlockTemplate(ctx chainTemplateContext, mempoolEpoc
 	if m.template == nil || m.template.tipHash != ctx.tipHash || m.template.mempoolEpoch >= mempoolEpoch {
 		return types.Block{}, nil, false, nil
 	}
-	maxTemplateBytes := int(consensus.NextBlockSizeLimit(ctx.blockSizeState, consensus.ParamsForProfile(m.svc.cfg.Profile)))
-	if maxTemplateBytes > 1024 {
-		maxTemplateBytes -= 1024
-	}
+	maxTemplateBytes := templateTxBudget(ctx.blockSizeState, consensus.ParamsForProfile(m.svc.cfg.Profile))
 	if m.template.usedTxBytes >= maxTemplateBytes {
 		return types.Block{}, nil, false, nil
 	}
-	if !m.svc.pool.ContainsAll(m.template.selected) {
-		return types.Block{}, nil, false, nil
-	}
-
 	appendSelectStartedAt := time.Now()
-	added, addedFees := m.svc.pool.AppendForBlockOverlayWithLookup(m.template.baseLookup, m.template.selectionView, consensus.TxValidationContext{
+	added, addedFees, ok := m.svc.pool.TryExtendTemplate(m.template.baseLookup, m.template.selectionView, consensus.TxValidationContext{
 		Params:      consensus.ParamsForProfile(m.svc.cfg.Profile),
 		SpendHeight: ctx.height + 1,
 	}, consensus.DefaultConsensusRules(), maxTemplateBytes, m.template.selected)
 	m.svc.perf.noteTemplateSelectDuration(time.Since(appendSelectStartedAt))
+	if !ok {
+		return types.Block{}, nil, false, nil
+	}
 	if len(added) == 0 {
 		assembleStartedAt := time.Now()
 		block, err := m.assembleBlockTemplate(ctx, m.template.selectedTxs, m.template.selectedTxIDs, m.template.selectedAuthIDs, m.template.totalFees, m.template.selectionAcc)

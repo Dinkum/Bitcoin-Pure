@@ -128,6 +128,7 @@ type Pool struct {
 	topByFee    []SnapshotEntry
 	topDirty    bool
 	snapshot    []SnapshotEntry
+	sortedIDs   [][32]byte
 	// The bounded mutation journal lets restart persistence scale with changed
 	// records. persistenceFloor forces a full reconciliation after overflow.
 	persistenceSeq   uint64
@@ -164,6 +165,25 @@ func NewWithConfig(cfg PoolConfig) *Pool {
 		statsDirty: true,
 	}
 }
+
+// FeeDemand groups the encoded bytes waiting at each whole-atom rate.
+// When everything fits, the relay floor suffices and no scan is needed.
+func (p *Pool) FeeDemand(blockBytes int) map[uint64]int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.stats.bytes < blockBytes {
+		return nil
+	}
+	demand := make(map[uint64]int)
+	for _, entry := range p.entries {
+		if entry.Size > 0 {
+			demand[entry.Fee/uint64(entry.Size)] += entry.Size
+		}
+	}
+	return demand
+}
+
+func (p *Pool) Config() PoolConfig { return p.cfg }
 
 func (p *Pool) Count() int {
 	p.mu.RLock()
@@ -348,17 +368,6 @@ func (p *Pool) ShortIDMatches(shortIDFn func([32]byte) uint64, wanted map[uint64
 	return matches
 }
 
-func (p *Pool) ContainsAll(entries []SnapshotEntry) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	for _, entry := range entries {
-		if _, ok := p.entries[entry.TxID]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
 func (p *Pool) RemoveConfirmed(block *types.Block) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -526,7 +535,7 @@ func (p *Pool) removeEntriesLocked(remove map[[32]byte]struct{}) {
 	if len(remove) == 0 {
 		return
 	}
-	relink := false
+	var detached map[[32]byte]struct{}
 	for txid := range remove {
 		entry := p.entries[txid]
 		if entry == nil {
@@ -534,8 +543,11 @@ func (p *Pool) removeEntriesLocked(remove map[[32]byte]struct{}) {
 		}
 		for childID := range entry.Children {
 			if _, removed := remove[childID]; !removed {
-				relink = true
-				break
+				if detached == nil {
+					detached = make(map[[32]byte]struct{})
+				}
+				detached[childID] = struct{}{}
+				delete(p.entries[childID].Parents, txid)
 			}
 		}
 		for _, input := range entry.Tx.Base.Inputs {
@@ -570,13 +582,23 @@ func (p *Pool) removeEntriesLocked(remove map[[32]byte]struct{}) {
 		}
 		delete(p.entries, txid)
 	}
-	// Surviving children may lose ancestors through multiple paths. Rebuild
-	// their graph and package scores when a confirmation severs those links.
-	if relink {
-		p.reindex()
+	p.removeSelectionCandidatesLocked(remove)
+	// A confirmed parent can reach a surviving descendant through several
+	// children. Recompute each affected package once, after all edges are cut.
+	if len(detached) == 0 {
 		return
 	}
-	p.removeSelectionCandidatesLocked(remove)
+	for id := range p.collectRecursive(detached) {
+		entry := p.entries[id]
+		entry.AncestorCount, entry.AncestorSize, entry.AncestorFees = 1, entry.Size, entry.Fee
+		for ancestor := range p.gatherAncestors(entry.Parents) {
+			parent := p.entries[ancestor]
+			entry.AncestorCount++
+			entry.AncestorSize += parent.Size
+			entry.AncestorFees += parent.Fee
+		}
+		p.upsertSelectionCandidateLocked(id)
+	}
 }
 
 func (p *Pool) Epoch() uint64 {
@@ -588,10 +610,30 @@ func (p *Pool) Epoch() uint64 {
 func (p *Pool) bumpEpochLocked() {
 	p.epoch++
 	p.snapshot = nil
+	p.sortedIDs = nil
 	p.statsDirty = true
-	if p.selection != nil {
-		p.selection.epoch = p.epoch
+}
+
+// SortedTxIDs returns a shared, read-only slice for reconciliation.
+func (p *Pool) SortedTxIDs() [][32]byte {
+	p.mu.RLock()
+	if ids := p.sortedIDs; ids != nil {
+		p.mu.RUnlock()
+		return ids
 	}
+	epoch := p.epoch
+	ids := make([][32]byte, 0, len(p.entries))
+	for id := range p.entries {
+		ids = append(ids, id)
+	}
+	p.mu.RUnlock()
+	sortTxIDs(ids)
+	p.mu.Lock()
+	if p.epoch == epoch {
+		p.sortedIDs = ids
+	}
+	p.mu.Unlock()
+	return ids
 }
 
 func (p *Pool) snapshotLocked() []SnapshotEntry {

@@ -2,6 +2,7 @@ package consensus
 
 import (
 	"bitcoin-pure/internal/types"
+	"bytes"
 	"errors"
 	"math"
 	"testing"
@@ -427,5 +428,55 @@ func TestAdvanceBlockSizeStateABLANegativeBranchClampsToFloor(t *testing.T) {
 	}
 	if got := NextBlockSizeLimit(prev, params); got != params.BlockSizeFloor {
 		t.Fatalf("next limit = %d, want %d", got, params.BlockSizeFloor)
+	}
+}
+
+func TestMineHeaderRangeMatchesCanonicalHash(t *testing.T) {
+	params := RegtestParams()
+	const nbits = 0x200fffff
+	raw, err := compactToTarget(nbits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := targetToHashBytes(raw)
+	for i := range 512 {
+		h := types.BlockHeader{
+			Version:        1,
+			PrevBlockHash:  [32]byte{byte(i)},
+			MerkleTxIDRoot: [32]byte{byte(i + 10)},
+			MerkleAuthRoot: [32]byte{byte(i + 30)},
+			UTXORoot:       [32]byte{31: byte(i + 40)},
+			Timestamp:      params.GenesisTimestamp + uint64(i),
+			NBits:          nbits,
+			Nonce:          uint64(i)<<48 | 7,
+		}
+		want := h
+		for {
+			hash := HeaderHash(&want)
+			if bytes.Compare(hash[:], target[:]) <= 0 {
+				break
+			}
+			want.Nonce++
+		}
+		got, ok, err := MineHeaderRange(h, params, want.Nonce, nil)
+		if err != nil || !ok || got != want {
+			t.Fatalf("case %d got nonce %d, want %d, error %v", i, got.Nonce, want.Nonce, err)
+		}
+		if _, ok, err := MineHeaderRange(h, params, want.Nonce-1, nil); ok || !errors.Is(err, ErrMiningNonceExhausted) {
+			t.Fatalf("case %d exceeded range, ok=%v err=%v", i, ok, err)
+		}
+	}
+}
+
+func TestMineHeaderRangeChecksCancellationFromFirstNonce(t *testing.T) {
+	h := types.BlockHeader{NBits: 0x03000001, Nonce: 13}
+	var checks []uint64
+	_, ok, err := MineHeaderRange(h, RegtestParams(), math.MaxUint64, func(n uint64) bool { checks = append(checks, n); return len(checks) < 2 })
+	if err != nil || ok || len(checks) != 2 || checks[0] != 13 || checks[1] != 4109 {
+		t.Fatalf("checks=%v ok=%v err=%v", checks, ok, err)
+	}
+	h.Nonce = math.MaxUint64
+	if _, ok, err = MineHeaderRange(h, RegtestParams(), math.MaxUint64, nil); ok || !errors.Is(err, ErrMiningNonceExhausted) {
+		t.Fatalf("last nonce ok=%v err=%v", ok, err)
 	}
 }
